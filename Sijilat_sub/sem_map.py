@@ -137,12 +137,22 @@ class PnLLineItem(BaseModel):
     )
 
 
+
 class SijilatSubmission(BaseModel):
     company_name: str = Field(description="Full legal name of the company.")
     cr_number: str = Field(description="Commercial registration number strictly WITHOUT '-1' suffix (e.g. '123456').")
     financial_year: str = Field(description="4-digit year of the latest reporting period, e.g. '2025'.")
+    financial_year_end_date: str = Field(description="Period end date in DD/MM/YYYY format, e.g. '31/12/2025'.")
+    audit_report_date: str = Field(description="Date the Independent Auditor's Report was signed, in DD/MM/YYYY format.")
+    currency: Literal["Bahrain Dinar", "US Dollar", "Saudi Riyal", "UAE Dirham", "Euro"] = Field(
+        description="Reporting currency of the financial statements ('Bahrain Dinar' for BD/BHD, 'US Dollar' for USD/$)."
+    )
     auditor_opinion: Literal["Unqualified", "Qualified", "Adverse", "Disclaimer"] = Field(
-        description="Opinion type from the Independent Auditor's Report ('Unqualified' if clean/unmodified opinion)."
+        description=(
+            "Opinion type from the Independent Auditor's Report: "
+            "'Unqualified' if clean/unmodified (INCLUDING reports with Emphasis of Matter or Going Concern paragraphs); "
+            "'Qualified' ONLY if the Opinion section explicitly says 'Qualified Opinion' or 'Except for...'."
+        )
     )
     balance_sheet_items: list[BSLineItem] = Field(
         description="ONLY non-zero line items from the Statement of Financial Position (exclude subtotals and totals)."
@@ -155,36 +165,83 @@ class SijilatSubmission(BaseModel):
         description="Total equity and liabilities figure stated on the Statement of Financial Position."
     )
 
-
 def build_prompt_payload(pdf_path: str, prompt_text: str) -> list:
     """
-    Inspects each sliced page individually: sends embedded text when present,
-    and renders scanned pages (such as signed FS pages) as PNG images.
+    Slices ONLY:
+      1. Information about the Company (CR, company name)
+      2. Auditor's Opinion first page + signature/date page
+      3. Statement of Financial Position & Statement of Profit or Loss (digital OR scanned images)
+    Explicitly ignores TOC, Changes in Equity, Cash Flows, and Notes pages.
     """
     if not os.path.isfile(pdf_path):
         raise FileNotFoundError(f"Audit PDF not found: {pdf_path}")
 
+    size_mb = os.path.getsize(pdf_path) / (1024 * 1024)
+    if size_mb > 2.0:
+        print(f"[WARN] PDF is {size_mb:.2f} MB — Sijilat's upload limit is 2.0 MB. Compressing copy to .cache/...")
+        compress_pdf_under_2mb(pdf_path)
+
     doc = pymupdf.open(pdf_path)
-    section_triggers = (
-        "commercial registration",
-        "information about the company",
-        "independent auditor",
-        "in our opinion",
-        "statement of financial position",
-        "total equity and liabilities",
-        "profit or loss",
-        "comprehensive income",
-    )
+    total_pages = len(doc)
 
-    selected_indices: set[int] = set()
-    for idx in range(len(doc)):
+    info_triggers = ("commercial registration", "information about the company", "registered office")
+    opinion_triggers = ("independent auditor", "in our opinion", "basis for qualified", "basis for adverse", "disclaimer of opinion")
+
+    info_pages: set[int] = set()
+    opinion_pages: list[int] = []
+    digital_fs_pages: set[int] = set()
+
+    for idx in range(total_pages):
         text_lower = doc[idx].get_text("text").lower()
-        if any(kw in text_lower for kw in section_triggers):
-            selected_indices.add(idx)
 
-    # Always include pages 2–8 if keyword matching finds fewer than 3 pages (e.g., fully scanned PDFs)
+        # Skip TOC, Notes, Changes in Equity, and Cash Flows so they never pollute extraction
+        is_excluded = (
+            "contents" in text_lower
+            or "table of" in text_lower
+            or "notes to the financial statements" in text_lower
+            or "statement of changes in equity" in text_lower
+            or "statement of cash flows" in text_lower
+        )
+        if is_excluded:
+            continue
+
+        if any(kw in text_lower for kw in info_triggers):
+            info_pages.add(idx)
+
+        if any(kw in text_lower for kw in opinion_triggers):
+            opinion_pages.append(idx)
+
+        # Strict primary-statement check for digital BS and P&L pages
+        is_digital_bs = "statement of financial position" in text_lower and "total assets" in text_lower
+        is_digital_pnl = ("profit or loss" in text_lower or "statement of income" in text_lower) and (
+            "revenue" in text_lower or "gross profit" in text_lower
+        )
+        if is_digital_bs or is_digital_pnl:
+            digital_fs_pages.add(idx)
+
+    selected_indices: set[int] = set(info_pages)
+
+    last_opinion_idx: int | None = None
+    if opinion_pages:
+        selected_indices.add(opinion_pages[0])
+        last_opinion_idx = opinion_pages[-1]
+        selected_indices.add(last_opinion_idx)
+
+    if digital_fs_pages:
+        selected_indices.update(digital_fs_pages)
+
+    # Always scan forward from the end of the Auditor's Opinion for scanned signature + signed BS/P&L pages
+    if len(digital_fs_pages) < 3:
+        scan_start = (last_opinion_idx + 1) if last_opinion_idx is not None else 2
+        scanned_after_opinion = [
+            idx for idx in range(scan_start, min(total_pages, scan_start + 6))
+            if len(doc[idx].get_text("text").strip()) < 150
+        ]
+        selected_indices.update(scanned_after_opinion[:4])
+
+    # Fallback if the entire PDF is scanned from cover to end
     if len(selected_indices) < 3:
-        selected_indices.update(range(1, min(8, len(doc))))
+        selected_indices.update(range(1, min(12, total_pages)))
 
     ordered_pages = sorted(selected_indices)[:7]
     contents: list = [prompt_text]
@@ -197,7 +254,7 @@ def build_prompt_payload(pdf_path: str, prompt_text: str) -> list:
             contents.append(f"=== PAGE {p_idx + 1} (TEXT) ===\n{page_text}")
         else:
             image_pages.append(p_idx + 1)
-            pix = doc[p_idx].get_pixmap(dpi=150)
+            pix = doc[p_idx].get_pixmap(dpi=250)
             contents.append(f"=== PAGE {p_idx + 1} (SCANNED IMAGE) ===")
             contents.append(types.Part.from_bytes(data=pix.tobytes("png"), mime_type="image/png"))
 
@@ -205,8 +262,9 @@ def build_prompt_payload(pdf_path: str, prompt_text: str) -> list:
     print(f"[PDF SLICER] Pages 1-indexed -> Text: {text_pages} | Scanned Images: {image_pages}")
     return contents
 
-
 def normalize_labels(data: SijilatSubmission) -> SijilatSubmission:
+    """Snaps labels to exact Sijilat spellings and merges duplicate (section, label) rows."""
+    merged_bs: dict[tuple[str, str], BSLineItem] = {}
     for item in data.balance_sheet_items:
         allowed = SIJILAT_BS_LABELS[item.section]
         exact = [lbl for lbl in allowed if lbl.lower() == item.sijilat_label.lower()]
@@ -217,6 +275,14 @@ def normalize_labels(data: SijilatSubmission) -> SijilatSubmission:
             if close:
                 item.sijilat_label = close[0]
 
+        key = (item.section, item.sijilat_label)
+        if key in merged_bs:
+            merged_bs[key].amount = round(merged_bs[key].amount + item.amount, 2)
+        else:
+            merged_bs[key] = item
+    data.balance_sheet_items = list(merged_bs.values())
+
+    merged_pnl: dict[tuple[str, str], PnLLineItem] = {}
     for item in data.income_statement_items:
         allowed = SIJILAT_PNL_LABELS[item.section]
         exact = [lbl for lbl in allowed if lbl.lower() == item.sijilat_label.lower()]
@@ -227,9 +293,37 @@ def normalize_labels(data: SijilatSubmission) -> SijilatSubmission:
             if close:
                 item.sijilat_label = close[0]
 
+        key = (item.section, item.sijilat_label)
+        if key in merged_pnl:
+            merged_pnl[key].amount = round(merged_pnl[key].amount + item.amount, 2)
+        else:
+            merged_pnl[key] = item
+    data.income_statement_items = list(merged_pnl.values())
+
     data.cr_number = data.cr_number.split("-")[0].strip()
     return data
 
+
+def compress_pdf_under_2mb(pdf_path: str) -> str:
+    """Saves a compressed <2MB copy inside .cache/ when the original audit PDF exceeds Sijilat's 2MB cap."""
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    out_path = os.path.join(CACHE_DIR, f"compressed_{os.path.basename(pdf_path)}")
+    src = pymupdf.open(pdf_path)
+
+    for dpi in (110, 90, 72):
+        out = pymupdf.open()
+        for page in src:
+            pix = page.get_pixmap(dpi=dpi)
+            img_page = out.new_page(width=page.rect.width, height=page.rect.height)
+            img_page.insert_image(page.rect, stream=pix.tobytes("jpeg", jpg_quality=70))
+        out.save(out_path, garbage=4, deflate=True)
+        out.close()
+        if os.path.getsize(out_path) <= 1.95 * 1024 * 1024:
+            break
+
+    src.close()
+    print(f"[COMPRESS] Ready for Sijilat upload ({os.path.getsize(out_path) / (1024 * 1024):.2f} MB): {out_path}")
+    return out_path
 
 def validate_balance(data: SijilatSubmission) -> None:
     if not data.balance_sheet_items:
@@ -305,36 +399,60 @@ def extract_sijilat_data(pdf_path: str, use_cache: bool = True) -> SijilatSubmis
         temperature=0.0,
     )
 
-    candidate_models = ["gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-2.0-flash"]
-    response = None
+    candidate_models = ["gemini-2.5-flash", "gemini-3.5-flash-lite"]
     last_err = None
+    correction_note = ""
 
-    for model_name in candidate_models:
-        for attempt in range(2):
-            try:
-                print(f"[GEMINI] Querying {model_name} (attempt {attempt + 1})...")
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=contents,
-                    config=config,
-                )
+    for validation_pass in range(2):
+        pass_contents = list(contents)
+        if correction_note:
+            pass_contents.append(correction_note)
+
+        response = None
+        for model_name in candidate_models:
+            for attempt in range(2):
+                try:
+                    print(f"[GEMINI] Querying {model_name} (pass {validation_pass + 1}, attempt {attempt + 1})...")
+                    response = client.models.generate_content(
+                        model=model_name,
+                        contents=pass_contents,
+                        config=config,
+                    )
+                    break
+                except APIError as e:
+                    last_err = e
+                    if e.code == 404:
+                        print(f"[WARN] {model_name} unavailable (404). Switching model...")
+                        break
+                    if e.code in (429, 503):
+                        print(f"[WARN] {model_name} returned {e.code}. Retrying/switching...")
+                        time.sleep(2)
+                        continue
+                    raise
+            if response is not None:
                 break
-            except APIError as e:
-                last_err = e
-                if e.code in (429, 503):
-                    print(f"[WARN] {model_name} returned {e.code} (high demand / rate limit). Switching/retrying...")
-                    time.sleep(2)
-                    continue
-                raise
-        if response is not None:
+
+        if response is None:
+            raise RuntimeError(f"All Gemini models temporarily unavailable. Last error: {last_err}")
+
+        data = SijilatSubmission.model_validate_json(response.text)
+        data = normalize_labels(data)
+
+        try:
+            validate_balance(data)
             break
-
-    if response is None:
-        raise RuntimeError(f"All Gemini models temporarily unavailable. Last error: {last_err}")
-
-    data = SijilatSubmission.model_validate_json(response.text)
-    data = normalize_labels(data)
-    validate_balance(data)
+        except ValueError as ve:
+            last_err = ve
+            if validation_pass == 0:
+                print(f"[RETRY] {ve}\n[RETRY] Re-verifying scanned digits against section subtotals...")
+                correction_note = (
+                    f"\nCORRECTION REQUIRED: Your previous extraction failed the accounting balance check:\n{ve}\n"
+                    "Re-examine every digit in the scanned Statement of Financial Position image carefully "
+                    "(check common OCR confusions like 6 vs 8, 3 vs 8, 5 vs 6, and parentheses for negatives) "
+                    "and ensure each section's items sum exactly to the printed section subtotals and Total Assets / Total Equity and Liabilities."
+                )
+            else:
+                raise
 
     with open(cache_file, "w", encoding="utf-8") as f:
         f.write(data.model_dump_json(indent=2))
