@@ -162,7 +162,7 @@ def run_sijilat_draft(data: SijilatSubmission):
         print(f"  [BS]  {item.section} -> {item.sijilat_label}: {item.amount}")
     for item in data.income_statement_items:
         print(f"  [P&L] {item.section} -> {item.sijilat_label}: {item.amount}")
-        
+
     with sync_playwright() as p:
         browser = get_debug_browser(p)
         page = browser.contexts[0].pages[0]
@@ -227,12 +227,33 @@ def run_sijilat_draft(data: SijilatSubmission):
         if on_details_page:
             print("\n--- Filling Annual Report Details ---")
             page.locator("select").nth(0).wait_for(state="visible", timeout=15000)
-            page.locator("select").nth(0).select_option(label=data.financial_year)
-            page.locator("select").nth(1).select_option(label="TRUST CIRCLE FOR ACCOUNTING AND AUDIT SERVICES")
-            page.locator("select").nth(2).select_option(label="Bahrain Dinar")
-            page.locator("select").nth(3).select_option(label="Audited")
-            page.locator("select").nth(4).select_option(label=data.auditor_opinion)
-            page.get_by_text("Commercial Companies", exact=True).click()
+
+            # Log visible selects & text/date inputs on Step 2b to verify across different CR types
+            selects = page.locator("select")
+            selects.nth(0).select_option(label=data.financial_year)
+            selects.nth(1).select_option(label="TRUST CIRCLE FOR ACCOUNTING AND AUDIT SERVICES")
+            selects.nth(2).select_option(label=data.currency)
+            selects.nth(3).select_option(label="Audited")
+            selects.nth(4).select_option(label=data.auditor_opinion)
+
+            # Fill Audit Date or Financial Year End input if present on this CR's form
+            for inp_label, date_val in [
+                ("Audit Date", data.audit_report_date),
+                ("Report Date", data.audit_report_date),
+                ("Financial Year End", data.financial_year_end_date),
+            ]:
+                date_inp = page.locator(
+                    f"input[placeholder*='{inp_label}' i], input[aria-label*='{inp_label}' i]"
+                ).first
+                if date_inp.count() > 0 and date_inp.is_visible():
+                    date_inp.fill(date_val)
+                    date_inp.press("Tab")
+                    print(f"Filled [{inp_label}] -> {date_val}")
+
+            comm_radio = page.get_by_text("Commercial Companies", exact=True)
+            if comm_radio.count() > 0 and comm_radio.first.is_visible():
+                comm_radio.first.click()
+
             click_btn(page, "SAVE AND CONTINUE")
             on_bs_page = True
 
