@@ -1,7 +1,26 @@
 import re
 import difflib
-from playwright.sync_api import sync_playwright, Page
+from playwright.sync_api import sync_playwright, Page, Playwright, Browser
 from sem_map import extract_sijilat_data, SijilatSubmission
+import subprocess
+import time
+
+def get_debug_browser(p: Playwright) -> Browser:
+    """Connects to an existing debug Chrome session, or launches one and waits for eKey login."""
+    try:
+        return p.chromium.connect_over_cdp("http://localhost:9222")
+    except Exception:
+        chrome_path = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        subprocess.Popen([
+            chrome_path,
+            "--remote-debugging-port=9222",
+            r"--user-data-dir=C:\Temp\ChromeSijilat",
+            "https://www.sijilat.bh",
+        ])
+        time.sleep(3)
+        browser = p.chromium.connect_over_cdp("http://localhost:9222")
+        input("\n[ACTION REQUIRED] Log into Sijilat via eKey in the opened Chrome window, then press ENTER here to continue...")
+        return browser
 
 
 def click_btn(page: Page, label: str):
@@ -135,8 +154,17 @@ def fill_income_statement(page: Page, items: list):
 
 
 def run_sijilat_draft(data: SijilatSubmission):
+    if not data.balance_sheet_items:
+        raise ValueError("No Balance Sheet items in extracted payload; aborting Sijilat fill.")
+
+    print("\n--- Extracted Payload Summary ---")
+    for item in data.balance_sheet_items:
+        print(f"  [BS]  {item.section} -> {item.sijilat_label}: {item.amount}")
+    for item in data.income_statement_items:
+        print(f"  [P&L] {item.section} -> {item.sijilat_label}: {item.amount}")
+        
     with sync_playwright() as p:
-        browser = p.chromium.connect_over_cdp("http://localhost:9222")
+        browser = get_debug_browser(p)
         page = browser.contexts[0].pages[0]
 
         # Dismiss any alert modal if present
@@ -245,5 +273,23 @@ def run_sijilat_draft(data: SijilatSubmission):
 
 
 if __name__ == "__main__":
-    submission_data = extract_sijilat_data()
+    import sys
+    import tkinter as tk
+    from tkinter import filedialog
+
+    if len(sys.argv) > 1:
+        pdf_file = sys.argv[1]
+    else:
+        root = tk.Tk()
+        root.withdraw()
+        pdf_file = filedialog.askopenfilename(
+            title="Select Signed Audit Report PDF",
+            filetypes=[("PDF Files", "*.pdf")],
+        )
+
+    if not pdf_file:
+        print("No PDF selected. Exiting.")
+        sys.exit(0)
+
+    submission_data = extract_sijilat_data(pdf_file)
     run_sijilat_draft(submission_data)
