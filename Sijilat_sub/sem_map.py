@@ -12,9 +12,20 @@ from google import genai
 from google.genai import types
 from google.genai.errors import APIError
 
-load_dotenv(find_dotenv())
+def get_base_dir() -> str:
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.abspath(__file__))
 
-CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".cache")
+
+BASE_DIR = get_base_dir()
+CACHE_DIR = os.path.join(BASE_DIR, ".cache")
+
+local_env = os.path.join(BASE_DIR, ".env")
+if os.path.isfile(local_env):
+    load_dotenv(local_env)
+else:
+    load_dotenv(find_dotenv())
 
 BalanceSheetSection = Literal[
     "Non-Current Assets",
@@ -149,9 +160,12 @@ class SijilatSubmission(BaseModel):
     )
     auditor_opinion: Literal["Unqualified", "Qualified", "Adverse", "Disclaimer"] = Field(
         description=(
-            "Opinion type from the Independent Auditor's Report: "
-            "'Unqualified' if clean/unmodified (INCLUDING reports with Emphasis of Matter or Going Concern paragraphs); "
-            "'Qualified' ONLY if the Opinion section explicitly says 'Qualified Opinion' or 'Except for...'."
+            "Opinion type strictly from the main Opinion section at the start of the Independent Auditor's Report: "
+            "'Unqualified' if clean/unmodified (INCLUDING reports with Going Concern or Emphasis of Matter paragraphs); "
+            "'Qualified' ONLY if the main Opinion heading/paragraph explicitly says 'Qualified opinion'; "
+            "'Disclaimer' ONLY if it says 'Disclaimer of opinion' or 'unable to form an audit opinion'; "
+            "'Adverse' ONLY if it says 'Adverse opinion'. "
+            "IGNORE any mention of 'Basis for qualified opinion' inside the later 'Report on other legal and regulatory requirements' section."
         )
     )
     balance_sheet_items: list[BSLineItem] = Field(
@@ -164,6 +178,7 @@ class SijilatSubmission(BaseModel):
     reported_total_equity_and_liabilities: float = Field(
         description="Total equity and liabilities figure stated on the Statement of Financial Position."
     )
+
 
 def build_prompt_payload(pdf_path: str, prompt_text: str) -> list:
     """
@@ -194,13 +209,15 @@ def build_prompt_payload(pdf_path: str, prompt_text: str) -> list:
     for idx in range(total_pages):
         text_lower = doc[idx].get_text("text").lower()
 
-        # Skip TOC, Notes, Changes in Equity, and Cash Flows so they never pollute extraction
-        is_excluded = (
-            "contents" in text_lower
-            or "table of" in text_lower
-            or "notes to the financial statements" in text_lower
-            or "statement of changes in equity" in text_lower
-            or "statement of cash flows" in text_lower
+        # Never exclude Independent Auditor's Report pages; only check the page header for TOC/Equity/Cash Flows/Notes
+        header_lower = text_lower[:350]
+        is_auditor_page = "independent auditor" in text_lower
+        is_excluded = (not is_auditor_page) and (
+            "contents" in header_lower
+            or "table of" in header_lower
+            or "notes to the financial statements" in header_lower
+            or "statement of changes in equity" in header_lower
+            or "statement of cash flows" in header_lower
         )
         if is_excluded:
             continue
@@ -254,7 +271,7 @@ def build_prompt_payload(pdf_path: str, prompt_text: str) -> list:
             contents.append(f"=== PAGE {p_idx + 1} (TEXT) ===\n{page_text}")
         else:
             image_pages.append(p_idx + 1)
-            pix = doc[p_idx].get_pixmap(dpi=250)
+            pix = doc[p_idx].get_pixmap(dpi=300, colorspace=pymupdf.csGRAY)
             contents.append(f"=== PAGE {p_idx + 1} (SCANNED IMAGE) ===")
             contents.append(types.Part.from_bytes(data=pix.tobytes("png"), mime_type="image/png"))
 
@@ -355,6 +372,61 @@ def get_cache_path(pdf_path: str) -> str:
     os.makedirs(CACHE_DIR, exist_ok=True)
     return os.path.join(CACHE_DIR, f"{digest}.json")
 
+def get_ready_upload_pdf(pdf_path: str) -> str:
+    """Returns the original PDF path if <= 1.95 MB, or a compressed < 2MB copy in .cache/."""
+    size_mb = os.path.getsize(pdf_path) / (1024 * 1024)
+    if size_mb <= 1.95:
+        return os.path.abspath(pdf_path)
+
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    out_path = os.path.join(CACHE_DIR, f"compressed_{os.path.basename(pdf_path)}")
+    if os.path.isfile(out_path) and os.path.getsize(out_path) <= 1.95 * 1024 * 1024:
+        return out_path
+
+    print(f"[COMPRESS] Original PDF is {size_mb:.2f} MB (> 2.0 MB Sijilat limit). Compressing...")
+    return compress_pdf_under_2mb(pdf_path)
+
+
+def detect_explicit_opinion(pdf_path: str) -> str | None:
+    """
+    Classifies the opinion strictly from the audit opinion section (ignoring regulatory
+    boilerplate at the end of the report that may contain template typos).
+    """
+    doc = pymupdf.open(pdf_path)
+    opinion_chunks: list[str] = []
+    for page in doc:
+        low = page.get_text("text").lower()
+        if any(k in low for k in (
+            "independent auditor",
+            "basis for disclaimer",
+            "disclaimer of opinion",
+            "unable to form an audit opinion",
+            "basis for qualified",
+            "qualified opinion",
+            "basis for adverse",
+            "adverse opinion",
+            "basis for opinion",
+        )):
+            # Strip the regulatory boilerplate section at the end of the auditor's report
+            cleaned = low.split("report on other legal and regulatory requirements")[0]
+            opinion_chunks.append(cleaned)
+    doc.close()
+
+    combined = "\n".join(opinion_chunks)
+    if len(combined.strip()) < 150:
+        return None  # Scanned opinion page -> let Gemini Vision classify it
+
+    if any(k in combined for k in ("disclaimer of opinion", "basis for disclaimer", "unable to form an audit opinion", "do not express an opinion")):
+        res = "Disclaimer"
+    elif any(k in combined for k in ("qualified opinion", "basis for qualified opinion")):
+        res = "Qualified"
+    elif any(k in combined for k in ("adverse opinion", "basis for adverse opinion")):
+        res = "Adverse"
+    else:
+        res = "Unqualified"
+
+    print(f"[OPINION CHECK] Deterministic opinion from report text: {res}")
+    return res
 
 def extract_sijilat_data(pdf_path: str, use_cache: bool = True) -> SijilatSubmission:
     cache_file = get_cache_path(pdf_path)
@@ -376,10 +448,11 @@ def extract_sijilat_data(pdf_path: str, use_cache: bool = True) -> SijilatSubmis
     1. Extract figures ONLY from the LATEST financial year column (e.g., 2025). Ignore prior-year comparative columns (e.g., 2024).
     2. Ignore zero ('0'), dash ('-'), or blank rows. Only return non-zero line items.
     3. Do NOT include section subtotals or totals (such as 'Total current assets', 'Total equity', 'Loss for the period', or 'Total comprehensive loss') as line items—only individual line items.
-    4. Balance Sheet signs: Assets and Liabilities are positive. Under Equity, Share Capital and positive reserves are positive, while losses/deficits/negative current accounts shown in brackets like (1,695) MUST be negative (-1695.0).
+    4. Balance Sheet signs: Assets and Liabilities are positive. Under Equity, Share Capital and positive reserves are positive, while losses/deficits/negative current accounts shown in brackets like (1,695) MUST be negative (-1695.0). CAUTION ON SCANNED BRACKETS: Do NOT misread an opening parenthesis '(' as a leading digit '3' or '1' (for example, '(3,778)' has 4 digits and equals -3778.0, NEVER -37778.0). Always verify that your extracted items sum to the printed section subtotals (Total Assets, Total Equity, Total Liabilities).
     5. Income Statement signs: Enter BOTH revenue and standard expense items as POSITIVE numbers (e.g., if General and administrative expenses is shown as (1,695), output +1695.0 under 'Income Statement - Expenses').
     6. Strip the '-1' suffix from the Commercial Registration Number (e.g., '170459-1' -> '170459').
-    7. Map every non-zero row to the EXACT matching label from the allowed Sijilat dictionaries below. If no specific label fits, map it to 'Others' (or 'others') in that exact section:
+    7. Map every non-zero row to the EXACT matching label from the allowed Sijilat dictionaries below. If no specific label fits, map it to 'Others' (or 'others') in that exact section.
+       - auditor_opinion: Classify strictly from the main Opinion section at the start of the Independent Auditor's Report (ignore boilerplate under 'Report on other legal and regulatory requirements'). Return 'Disclaimer' if 'Disclaimer of opinion' or 'unable to form an audit opinion' is stated; 'Qualified' ONLY if 'Qualified opinion' is stated; 'Adverse' ONLY if 'Adverse opinion' is stated; otherwise 'Unqualified' (even if Going Concern or Emphasis of Matter is present).
     8. CANONICAL MAPPING PREFERENCES (use these exact Sijilat labels whenever the audit report uses standard IFRS combined lines):
        - "Trade and other receivables" -> "Account Recivables"
        - "Fixed deposits" / "Term deposits" -> "Short Term Bank Deposits"
@@ -413,7 +486,7 @@ def extract_sijilat_data(pdf_path: str, use_cache: bool = True) -> SijilatSubmis
     last_err = None
     correction_note = ""
 
-    for validation_pass in range(2):
+    for validation_pass in range(3):
         pass_contents = list(contents)
         if correction_note:
             pass_contents.append(correction_note)
@@ -447,26 +520,49 @@ def extract_sijilat_data(pdf_path: str, use_cache: bool = True) -> SijilatSubmis
 
         data = SijilatSubmission.model_validate_json(response.text)
         data = normalize_labels(data)
+        explicit_op = detect_explicit_opinion(pdf_path)
+        if explicit_op is not None:
+            data.auditor_opinion = explicit_op
 
         try:
             validate_balance(data)
             break
         except ValueError as ve:
             last_err = ve
-            if validation_pass == 0:
-                print(f"[RETRY] {ve}\n[RETRY] Re-verifying scanned digits against section subtotals...")
+            if validation_pass < 2:
+                assets_sum = sum(x.amount for x in data.balance_sheet_items if "Assets" in x.section)
+                eq_liab_sum = sum(
+                    x.amount for x in data.balance_sheet_items
+                    if x.section in ("Equity", "Non-Current Liabilities", "Current Liabilities")
+                )
+                asset_diff = round(assets_sum - data.reported_total_assets, 2)
+                eq_diff = round(eq_liab_sum - data.reported_total_equity_and_liabilities, 2)
+
+                print(f"[RETRY] {ve}\n[RETRY] Re-verifying scanned digits (Assets diff: {asset_diff:+}, Eq+Liab diff: {eq_diff:+})...")
                 correction_note = (
                     f"\nCORRECTION REQUIRED: Your previous extraction failed the accounting balance check:\n{ve}\n"
-                    "Re-examine every digit in the scanned Statement of Financial Position image carefully "
-                    "(check common OCR confusions like 6 vs 8, 3 vs 8, 5 vs 6, and parentheses for negatives) "
-                    "and ensure each section's items sum exactly to the printed section subtotals and Total Assets / Total Equity and Liabilities."
+                    f"- Extracted Assets sum = {assets_sum} vs Printed Total Assets = {data.reported_total_assets} (difference: {asset_diff:+})\n"
+                    f"- Extracted Equity+Liabilities sum = {eq_liab_sum} vs Printed Total Equity & Liabilities = {data.reported_total_equity_and_liabilities} (difference: {eq_diff:+})\n"
+                    "Re-examine every digit in the scanned Statement of Financial Position image carefully:\n"
+                    "1. Check if an opening parenthesis '(' was misread as a leading digit like '3' or '1' (e.g. '(3,778)' is -3778.0, NOT -37778.0).\n"
+                    "2. Check single-digit OCR confusions (5 vs 8, 6 vs 8, 3 vs 8, 8 vs 9, 1 vs 7) until Assets == Total Assets and Equity+Liabilities == Total Equity and Liabilities."
                 )
             else:
                 raise
 
-    with open(cache_file, "w", encoding="utf-8") as f:
-        f.write(data.model_dump_json(indent=2))
-
+    cache_file = get_cache_path(pdf_path)
+    if use_cache and os.path.isfile(cache_file):
+        with open(cache_file, "r", encoding="utf-8") as f:
+            data = SijilatSubmission.model_validate_json(f.read())
+        explicit_op = detect_explicit_opinion(pdf_path)
+        if explicit_op is not None and data.auditor_opinion != explicit_op:
+            data.auditor_opinion = explicit_op
+            with open(cache_file, "w", encoding="utf-8") as f:
+                f.write(data.model_dump_json(indent=2))
+        validate_balance(data)
+        print(f"[CACHE HIT] Loaded validated extraction for {data.company_name} (CR: {data.cr_number}) | Opinion: {data.auditor_opinion}")
+        return data
+    
     print(f"[EXTRACTED] {data.company_name} | CR: {data.cr_number} | Year: {data.financial_year} | Opinion: {data.auditor_opinion}")
     return data
 
