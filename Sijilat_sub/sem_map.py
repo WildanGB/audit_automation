@@ -380,6 +380,16 @@ def extract_sijilat_data(pdf_path: str, use_cache: bool = True) -> SijilatSubmis
     5. Income Statement signs: Enter BOTH revenue and standard expense items as POSITIVE numbers (e.g., if General and administrative expenses is shown as (1,695), output +1695.0 under 'Income Statement - Expenses').
     6. Strip the '-1' suffix from the Commercial Registration Number (e.g., '170459-1' -> '170459').
     7. Map every non-zero row to the EXACT matching label from the allowed Sijilat dictionaries below. If no specific label fits, map it to 'Others' (or 'others') in that exact section:
+    8. CANONICAL MAPPING PREFERENCES (use these exact Sijilat labels whenever the audit report uses standard IFRS combined lines):
+       - "Trade and other receivables" -> "Account Recivables"
+       - "Fixed deposits" / "Term deposits" -> "Short Term Bank Deposits"
+       - "Cash and cash equivalents" -> "Cash And Cash Equivalents"
+       - "Right-of-use assets" -> "others" (under Non-Current Assets)
+       - "Trade and other payables" -> "Accout payables and accruals"
+       - "Lease liabilities" -> "Finance Lease Liabilities" (Non-Current) / "Finance Lease Liabilities- Current" (Current)
+       - "Employee's end of service benefits" -> "Provision for employees benefit"
+       - "Shareholder's current account" / "Partner's current account" -> "Partners Current Account"
+       - "General and administrative expenses" -> "Adminstrative Expenses"
 
     ALLOWED BALANCE SHEET LABELS:
     {json.dumps(SIJILAT_BS_LABELS, indent=2)}
