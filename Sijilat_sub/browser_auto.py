@@ -1,7 +1,7 @@
 import re
 import difflib
 from playwright.sync_api import sync_playwright, Page, Playwright, Browser
-from sem_map import extract_sijilat_data, SijilatSubmission
+from sem_map import extract_sijilat_data, SijilatSubmission, get_ready_upload_pdf
 import subprocess
 import time
 
@@ -276,7 +276,120 @@ def fill_income_statement(page: Page, items: list):
             flag = "  <-- CHECK ROW SHIFT" if (v25 == 0.0 or v24 == 0.0) else ""
             print(f"  {lbl:<48} | 2025: {v25:>10,.2f} | 2024: {v24:>10,.2f}{flag}")
 
-def run_sijilat_draft(data: SijilatSubmission):
+def select_option_fuzzy(select_loc, target: str):
+    """Instant exact-or-substring dropdown selection (no 30s exact-match stall)."""
+    options = select_loc.locator("option").evaluate_all(
+        "els => els.map(o => ({val: o.value, text: o.innerText.trim()}))"
+    )
+    target_low = target.lower()
+
+    for opt in options:
+        if opt["text"].lower() == target_low:
+            select_loc.select_option(value=opt["val"])
+            return
+
+    for opt in options:
+        if target_low in opt["text"].lower():
+            select_loc.select_option(value=opt["val"])
+            return
+
+    raise RuntimeError(f"Could not match '{target}' in dropdown options: {[o['text'] for o in options]}")
+
+
+def upload_annual_report_pdf(page: Page, pdf_path: str):
+    """
+    Automates Step 3 (Upload Documents).
+    Scopes to '.modal-content' (not '.modal-body') so the modal footer's UPLOAD button is visible.
+    """
+    upload_ready_path = get_ready_upload_pdf(pdf_path)
+    print(f"\n--- Uploading Stored File: {upload_ready_path} ---")
+
+    # 1. Open the Attach Document modal
+    attach_btn = page.locator("button, input[type='button'], a").filter(
+        has_text=re.compile(r"(ATTACH|ADD)\s*DOCUMENT", re.IGNORECASE)
+    ).locator("visible=true").first
+    attach_btn.wait_for(state="visible", timeout=15000)
+    print("[UPLOAD 1/4] Clicking ATTACH DOCUMENT...")
+    attach_btn.click()
+    page.wait_for_timeout(1000)
+
+    # Locate the visible Document Type <select> containing 'Annual Report'
+    doc_select = None
+    for _ in range(15):
+        visible_selects = page.locator("select:visible")
+        for idx in range(visible_selects.count()):
+            cand = visible_selects.nth(idx)
+            opts = cand.locator("option").evaluate_all(
+                "els => els.map(o => o.innerText.trim().toLowerCase())"
+            )
+            if any("annual report" in o for o in opts):
+                doc_select = cand
+                break
+        if doc_select is not None:
+            break
+        page.wait_for_timeout(300)
+
+    if doc_select is None:
+        raise RuntimeError("Upload modal opened, but Document Type dropdown with 'Annual Report' was not found.")
+
+    # Match modal-content or role=dialog (NOT modal-body) so header, body, and footer are all included
+    modal = doc_select.locator("xpath=ancestor::*[contains(@class,'modal-content') or @role='dialog'][1]")
+    container = modal if modal.count() > 0 else page
+
+    # 2. Select 'Annual Report *' instantaneously by option value
+    print("[UPLOAD 2/4] Selecting 'Annual Report'...")
+    select_option_fuzzy(doc_select, "Annual Report")
+    page.wait_for_timeout(800)
+
+    # 3. Attach the stored PDF directly to <input type='file'>
+    print("[UPLOAD 3/4] Attaching PDF file...")
+    file_input = container.locator("input[type='file']").first
+    if file_input.count() == 0:
+        file_input = page.locator("input[type='file']").last
+
+    if file_input.count() > 0:
+        file_input.set_input_files(upload_ready_path)
+    else:
+        picker_trigger = container.locator("button, label, a, input[type='button']").filter(
+            has_text=re.compile(r"Choose\s*File|Browse|Select\s*File|Upload\s*File", re.IGNORECASE)
+        ).locator("visible=true").first
+        with page.expect_file_chooser(timeout=10000) as fc_info:
+            picker_trigger.click()
+        fc_info.value.set_files(upload_ready_path)
+
+    page.wait_for_timeout(1000)
+
+    # 4. Click the modal's confirm button (in modal-footer) unless attaching already auto-uploaded
+    uploaded_row = page.locator("table tr", has_text=re.compile(r"Annual Report", re.IGNORECASE)).first
+    if not uploaded_row.is_visible():
+        btn_pattern = re.compile(r"^\s*(UPLOAD|ATTACH|ADD|SAVE|SUBMIT|OK|CONFIRM)(\s+DOCUMENT|\s+FILE)?\s*$", re.IGNORECASE)
+        confirm_btn = container.locator("button, input[type='submit'], input[type='button'], a").filter(
+            has_text=btn_pattern
+        ).locator("visible=true").last
+
+        if confirm_btn.count() == 0:
+            confirm_btn = page.locator(".modal-footer button:visible, .modal-footer a:visible").last
+
+        if confirm_btn.count() == 0:
+            btn_texts = container.locator("button:visible, a:visible, input[type='button']:visible, input[type='submit']:visible").evaluate_all(
+                "els => els.map(e => (e.innerText || e.value || '').trim()).filter(Boolean)"
+            )
+            raise RuntimeError(f"Could not find modal confirm button. Visible buttons: {btn_texts}")
+
+        btn_label = (confirm_btn.inner_text() or confirm_btn.get_attribute("value") or "").strip()
+        print(f"[UPLOAD 4/4] Clicking '{btn_label}' (enabled={confirm_btn.is_enabled()})...")
+        confirm_btn.click()
+
+    uploaded_row.wait_for(state="visible", timeout=15000)
+    page.wait_for_timeout(800)
+
+    click_btn(page, "SAVE AND CONTINUE")
+    page.get_by_text("Review Application", exact=False).wait_for(state="visible", timeout=15000)
+
+def run_sijilat_draft(data: SijilatSubmission, pdf_path: str | None = None):
+    if pdf_path is None:
+        pdf_path = pick_pdf_file()
+
     if not data.balance_sheet_items:
         raise ValueError("No Balance Sheet items in extracted payload; aborting Sijilat fill.")
 
@@ -363,7 +476,7 @@ def run_sijilat_draft(data: SijilatSubmission):
             selects.nth(1).select_option(label="TRUST CIRCLE FOR ACCOUNTING AND AUDIT SERVICES")
             selects.nth(2).select_option(label=data.currency)
             selects.nth(3).select_option(label="Audited")
-            selects.nth(4).select_option(label=data.auditor_opinion)
+            select_option_fuzzy(selects.nth(4), data.auditor_opinion)
 
             comm_radio = page.get_by_text("Commercial Companies", exact=True)
             if comm_radio.count() > 0 and comm_radio.first.is_visible():
@@ -393,19 +506,28 @@ def run_sijilat_draft(data: SijilatSubmission):
             fill_income_statement(page, data.income_statement_items)
             click_btn(page, "SAVE AND CONTINUE")
 
-        # Step 3: Open 'Attach Document' modal & pre-select 'Annual Report *' for the auditor
-        print("\n--- Opening Upload Documents Modal ---")
-        click_btn(page, "ATTACH DOCUMENT")
-        try:
-            doc_select = page.locator(".modal select, select").last
-            doc_select.wait_for(state="visible", timeout=5000)
-            doc_select.select_option(label="Annual Report *")
-        except Exception:
-            pass
+        # Step 3: Attach, upload, and advance to Review Application
+        upload_annual_report_pdf(page, pdf_path)
 
-        print("\n[DONE - HANDING OVER TO HUMAN AUDITOR]")
-        print("1. Drop/select the signed Audit Report PDF (< 2MB) in the modal.")
-        print("2. Click UPLOAD -> SAVE AND CONTINUE -> Review all figures -> SUBMIT.")
+        print("\n[DONE - READY FOR FINAL REVIEW]")
+        print("All figures and the Annual Report PDF have been uploaded.")
+        print("Review the summary on Sijilat and click SUBMIT when ready.")
+
+def pick_pdf_file() -> str:
+    if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]):
+        return os.path.abspath(sys.argv[1])
+
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    selected = filedialog.askopenfilename(
+        title="Select Client Audit Report PDF",
+        filetypes=[("PDF Files", "*.pdf")],
+    )
+    root.destroy()
+    if not selected:
+        raise SystemExit("No PDF selected. Exiting.")
+    return os.path.abspath(selected)
 
 
 if __name__ == "__main__":
@@ -413,19 +535,6 @@ if __name__ == "__main__":
     import tkinter as tk
     from tkinter import filedialog
 
-    if len(sys.argv) > 1:
-        pdf_file = sys.argv[1]
-    else:
-        root = tk.Tk()
-        root.withdraw()
-        pdf_file = filedialog.askopenfilename(
-            title="Select Signed Audit Report PDF",
-            filetypes=[("PDF Files", "*.pdf")],
-        )
-
-    if not pdf_file:
-        print("No PDF selected. Exiting.")
-        sys.exit(0)
-
-    submission_data = extract_sijilat_data(pdf_file)
-    run_sijilat_draft(submission_data)
+    pdf_path = pick_pdf_file()
+    submission_data = extract_sijilat_data(pdf_path)
+    run_sijilat_draft(submission_data, pdf_path)

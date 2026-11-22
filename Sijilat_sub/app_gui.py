@@ -1,0 +1,280 @@
+import os
+import sys
+import time
+import ctypes
+import inspect
+import threading
+import subprocess
+import tkinter as tk
+from tkinter import filedialog, scrolledtext, messagebox
+from playwright.sync_api import sync_playwright
+from sem_map import extract_sijilat_data, CACHE_DIR
+import browser_auto
+
+LAST_DIR_FILE = os.path.join(CACHE_DIR, "last_dir.txt")
+
+
+class AutomationTerminated(BaseException):
+    """Inherits from BaseException so retry wrappers (e.g., tenacity) do not swallow it."""
+    pass
+
+
+class TextRedirector:
+    """Safely routes print() statements to the GUI log box when compiled without a console."""
+    def __init__(self, widget: scrolledtext.ScrolledText):
+        self.widget = widget
+
+    def write(self, text: str):
+        if text:
+            self.widget.after(0, self._append, text)
+
+    def _append(self, text: str):
+        self.widget.configure(state="normal")
+        self.widget.insert(tk.END, text)
+        self.widget.see(tk.END)
+        self.widget.configure(state="disabled")
+
+    def flush(self):
+        pass
+
+
+class SijilatApp:
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.root.title("Trust Circle — Sijilat Annual Report Assistant")
+        self.root.geometry("740x500")
+        self.root.resizable(False, False)
+
+        self.pdf_path = tk.StringVar()
+        self.year_override = tk.StringVar(value="Auto (from PDF)")
+        self.login_confirmed = threading.Event()
+        self.stop_event = threading.Event()
+        self.worker_thread: threading.Thread | None = None
+
+        # Header
+        tk.Label(root, text="Sijilat Annual Report Automation", font=("Segoe UI", 14, "bold")).pack(pady=(14, 4))
+        tk.Label(
+            root,
+            text="Extracts audited financial statements and populates Sijilat up to document upload.",
+            fg="#555",
+        ).pack()
+
+        # File Picker Row
+        file_frame = tk.Frame(root)
+        file_frame.pack(fill="x", padx=20, pady=14)
+        tk.Entry(file_frame, textvariable=self.pdf_path, state="readonly", width=70).pack(
+            side="left", padx=(0, 8), ipady=4
+        )
+
+        # Year Override Row (keep on 'Auto (from PDF)' for normal filings)
+        opt_frame = tk.Frame(root)
+        opt_frame.pack(fill="x", padx=20, pady=(0, 10))
+        tk.Label(opt_frame, text="Filing Year:", fg="#444").pack(side="left")
+        tk.OptionMenu(opt_frame, self.year_override, "Auto (from PDF)", "2026", "2025", "2024", "2023").pack(
+            side="left", padx=(6, 0)
+        )
+
+        tk.Button(file_frame, text="Browse PDF...", command=self.browse_pdf, width=14).pack(side="right")
+
+        # Action Buttons
+        btn_frame = tk.Frame(root)
+        btn_frame.pack(pady=4)
+
+        self.run_btn = tk.Button(
+            btn_frame,
+            text="1. Extract & Start Sijilat",
+            command=self.start_worker,
+            bg="#1f6feb",
+            fg="white",
+            font=("Segoe UI", 10, "bold"),
+            width=23,
+            height=2,
+        )
+        self.run_btn.pack(side="left", padx=5)
+
+        self.login_btn = tk.Button(
+            btn_frame,
+            text="2. I've Logged In (Continue)",
+            command=self.confirm_login,
+            bg="#2da44e",
+            fg="white",
+            font=("Segoe UI", 10, "bold"),
+            width=24,
+            height=2,
+            state="disabled",
+        )
+        self.login_btn.pack(side="left", padx=5)
+
+        self.term_btn = tk.Button(
+            btn_frame,
+            text="Terminate",
+            command=self.terminate_worker,
+            bg="#cf222e",
+            fg="white",
+            font=("Segoe UI", 10, "bold"),
+            width=14,
+            height=2,
+            state="disabled",
+        )
+        self.term_btn.pack(side="left", padx=5)
+
+        # Live Log Box
+        self.log_box = scrolledtext.ScrolledText(
+            root, height=18, state="disabled", font=("Consolas", 9), bg="#111", fg="#e6edf3"
+        )
+        self.log_box.pack(fill="both", expand=True, padx=20, pady=14)
+
+        sys.stdout = TextRedirector(self.log_box)
+        sys.stderr = TextRedirector(self.log_box)
+
+    def browse_pdf(self):
+        start_dir = None
+        if os.path.isfile(LAST_DIR_FILE):
+            with open(LAST_DIR_FILE, "r", encoding="utf-8") as f:
+                saved = f.read().strip()
+                if os.path.isdir(saved):
+                    start_dir = saved
+
+        path = filedialog.askopenfilename(
+            initialdir=start_dir,
+            title="Select Signed Audit Report PDF",
+            filetypes=[("PDF Files", "*.pdf")],
+        )
+        if path:
+            abs_path = os.path.abspath(path)
+            self.pdf_path.set(abs_path)
+            os.makedirs(CACHE_DIR, exist_ok=True)
+            with open(LAST_DIR_FILE, "w", encoding="utf-8") as f:
+                f.write(os.path.dirname(abs_path))
+
+    def confirm_login(self):
+        self.login_btn.configure(state="disabled")
+        self.login_confirmed.set()
+
+    def _raise_in_worker(self):
+        """Injects AutomationTerminated into the active worker thread on 64-bit Windows."""
+        if not self.worker_thread or not self.worker_thread.is_alive() or self.worker_thread.ident is None:
+            return
+        set_async_exc = ctypes.pythonapi.PyThreadState_SetAsyncExc
+        set_async_exc.argtypes = [ctypes.c_ulong, ctypes.py_object]
+        set_async_exc.restype = ctypes.c_int
+        res = set_async_exc(ctypes.c_ulong(self.worker_thread.ident), ctypes.py_object(AutomationTerminated))
+        if res > 1:
+            set_async_exc(ctypes.c_ulong(self.worker_thread.ident), None)
+
+    def terminate_worker(self):
+        self.term_btn.configure(state="disabled")
+        self.login_btn.configure(state="disabled")
+        self.stop_event.set()
+        self.login_confirmed.set()
+        print("\n[TERMINATING] Stopping automation...")
+        self._raise_in_worker()
+
+    def check_cancelled(self):
+        if self.stop_event.is_set():
+            raise AutomationTerminated()
+
+    def ensure_chrome_ready(self):
+        """Checks if debug Chrome is running on 9222; if not, launches it and waits for staff eKey login."""
+        self.check_cancelled()
+        with sync_playwright() as p:
+            try:
+                b = p.chromium.connect_over_cdp("http://localhost:9222")
+                b.close()
+                return
+            except Exception:
+                pass
+
+        self.check_cancelled()
+        chrome_paths = [
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        ]
+        chrome_exe = next((c for c in chrome_paths if os.path.isfile(c)), None)
+        if not chrome_exe:
+            raise FileNotFoundError("Google Chrome not found in standard Program Files directories.")
+
+        subprocess.Popen([
+            chrome_exe,
+            "--remote-debugging-port=9222",
+            r"--user-data-dir=C:\Temp\ChromeSijilat",
+            "https://www.sijilat.bh",
+        ])
+        time.sleep(2.5)
+        self.check_cancelled()
+
+        print("\n[ACTION REQUIRED] Log into Sijilat via eKey in the Chrome window that just opened.")
+        print("Once you are on the Sijilat home/E-Services page, click '2. I've Logged In (Continue)' above.\n")
+        self.login_confirmed.clear()
+        self.root.after(0, lambda: self.login_btn.configure(state="normal"))
+        self.login_confirmed.wait()
+        self.check_cancelled()
+
+    def start_worker(self):
+        pdf = self.pdf_path.get()
+        if not pdf or not os.path.isfile(pdf):
+            messagebox.showwarning("Missing File", "Please select an audit report PDF first.")
+            return
+
+        self.stop_event.clear()
+        self.run_btn.configure(state="disabled")
+        self.term_btn.configure(state="normal")
+        self.worker_thread = threading.Thread(target=self.run_pipeline, args=(pdf,), daemon=True)
+        self.worker_thread.start()
+
+    def run_pipeline(self, pdf: str):
+        try:
+            print(f"=== Processing: {os.path.basename(pdf)} ===")
+            self.check_cancelled()
+            submission_data = extract_sijilat_data(pdf)
+
+            chosen_year = self.year_override.get()
+            if chosen_year != "Auto (from PDF)":
+                print(f"[TEST OVERRIDE] Overriding extracted year ({submission_data.financial_year}) -> {chosen_year}")
+                submission_data.financial_year = chosen_year
+
+            self.check_cancelled()
+            self.ensure_chrome_ready()
+            self.check_cancelled()
+
+            sig = inspect.signature(browser_auto.run_sijilat_draft)
+            if len(sig.parameters) >= 2:
+                browser_auto.run_sijilat_draft(submission_data, pdf)
+            else:
+                browser_auto.run_sijilat_draft(submission_data)
+
+        except Exception as e:
+            if self.stop_event.is_set():
+                print("[TERMINATED] Execution stopped by user.\n")
+            else:
+                err_msg = str(e)
+                print(f"\n[ERROR] {err_msg}\n")
+                self.root.after(0, lambda msg=err_msg: messagebox.showerror("Automation Error", msg))
+        except AutomationTerminated:
+            print("[TERMINATED] Execution stopped by user. Your Chrome window was left open.\n")
+        except Exception as e:
+            if self.stop_event.is_set():
+                print("[TERMINATED] Execution stopped by user.\n")
+            else:
+                print(f"\n[ERROR] {e}\n")
+                self.root.after(0, lambda: messagebox.showerror("Automation Error", str(e)))
+        except Exception as e:
+            if self.stop_event.is_set():
+                print("[TERMINATED] Execution stopped by user.\n")
+            else:
+                err_msg = str(e)
+                print(f"\n[ERROR] {err_msg}\n")
+                self.root.after(0, lambda msg=err_msg: messagebox.showerror("Automation Error", msg))
+        finally:
+            self.root.after(0, self._reset_buttons)
+
+    def _reset_buttons(self):
+        self.run_btn.configure(state="normal")
+        self.login_btn.configure(state="disabled")
+        self.term_btn.configure(state="disabled")
+
+
+if __name__ == "__main__":
+    root = tk.Tk()
+    app = SijilatApp(root)
+    root.mainloop()
