@@ -1,7 +1,26 @@
 import re
 import difflib
-from playwright.sync_api import sync_playwright, Page
-from sem_map import extract_sijilat_data, SijilatSubmission
+from playwright.sync_api import sync_playwright, Page, Playwright, Browser
+from sem_map import extract_sijilat_data, SijilatSubmission, get_ready_upload_pdf
+import subprocess
+import time
+
+def get_debug_browser(p: Playwright) -> Browser:
+    """Connects to an existing debug Chrome session, or launches one and waits for eKey login."""
+    try:
+        return p.chromium.connect_over_cdp("http://localhost:9222")
+    except Exception:
+        chrome_path = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        subprocess.Popen([
+            chrome_path,
+            "--remote-debugging-port=9222",
+            r"--user-data-dir=C:\Temp\ChromeSijilat",
+            "https://www.sijilat.bh",
+        ])
+        time.sleep(3)
+        browser = p.chromium.connect_over_cdp("http://localhost:9222")
+        input("\n[ACTION REQUIRED] Log into Sijilat via eKey in the opened Chrome window, then press ENTER here to continue...")
+        return browser
 
 
 def click_btn(page: Page, label: str):
@@ -11,6 +30,24 @@ def click_btn(page: Page, label: str):
     btn.scroll_into_view_if_needed()
     page.wait_for_timeout(250)
     btn.click()
+
+def find_visible_cr_input(page: Page):
+    """Finds the active, visible CR text box on Step 2a without matching hidden Step 1 inputs."""
+    candidates = [
+        page.get_by_placeholder(re.compile(r"Commercial Registration|CR\s*No|CR\s*Number", re.IGNORECASE)).locator("visible=true"),
+        page.get_by_label(re.compile(r"Commercial Registration|CR\s*No|CR\s*Number", re.IGNORECASE)).locator("visible=true"),
+        page.locator("input[type='text']:not([disabled]):not([readonly]):visible"),
+    ]
+    for _ in range(30):
+        for loc in candidates:
+            if loc.count() > 0:
+                return loc.first
+        page.wait_for_timeout(500)
+
+    inputs_info = page.locator("input:visible").evaluate_all(
+        "els => els.map(e => ({id: e.id, name: e.name, type: e.type, placeholder: e.placeholder}))"
+    )
+    raise RuntimeError(f"Could not find visible CR input on URL={page.url}. Visible inputs: {inputs_info}")
 
 
 def enter_numeric_value(input_box, amount: float) -> str:
@@ -27,8 +64,32 @@ def enter_numeric_value(input_box, amount: float) -> str:
     input_box.press("Tab")
     return input_box.input_value()
 
+SYNONYM_GROUPS = [
+    {"Account Recivables", "Other Receivable", "Advance/Prepayment/and Other Recivables"},
+    {"Short Term Bank Deposits", "others"},
+    {"Cash And Cash Equivalents", "Bank balance and cash"},
+    {"Accout payables and accruals", "Trade Payable", "Accrued expenses and other payables"},
+    {"Provision for employees benefit", "Employee Benefits"},
+    {"Accrued expenses and other payables", "Accrued expenses", "Accrued Expenses"}
+]
 
-def parse_sijilat_sections(page: Page) -> dict[str, dict[str, any]]:
+def parse_numeric_str(raw: str) -> float:
+    cleaned = raw.strip().replace(",", "")
+    if not cleaned or cleaned == "-":
+        return 0.0
+    try:
+        if cleaned.startswith("(") and cleaned.endswith(")"):
+            return -float(cleaned[1:-1])
+        return float(cleaned)
+    except ValueError:
+        return 0.0
+
+
+def parse_sijilat_sections(page: Page) -> dict[str, dict[str, tuple[any, float]]]:
+    """
+    Returns {section: {row_label: (editable_2025_input, prior_year_2024_value)}}.
+    Reads the 2024 comparative column from cell index 2 (whether plain <td> text or <input>).
+    """
     footer_to_section = {
         "total non-current assets": "Non-Current Assets",
         "total current assets": "Current Assets",
@@ -37,8 +98,8 @@ def parse_sijilat_sections(page: Page) -> dict[str, dict[str, any]]:
         "total current liabilities": "Current Liabilities",
     }
 
-    sections: dict[str, dict[str, any]] = {}
-    current_bucket: dict[str, any] = {}
+    sections: dict[str, dict[str, tuple[any, float]]] = {}
+    current_bucket: dict[str, tuple[any, float]] = {}
 
     rows = page.locator("table tr")
     for i in range(rows.count()):
@@ -57,10 +118,22 @@ def parse_sijilat_sections(page: Page) -> dict[str, dict[str, any]]:
 
         editable = row.locator("input:not([disabled]):not([readonly])")
         if editable.count() > 0 and first_cell and key != "items":
-            current_bucket[first_cell] = editable.first
-
+            prior_val = 0.0
+            for c_idx in range(1, cells.count()):
+                cell = cells.nth(c_idx)
+                # Skip the cell containing the editable 2025 input
+                if cell.locator("input:not([disabled]):not([readonly])").count() > 0:
+                    continue
+                disabled_inp = cell.locator("input")
+                raw_2024 = disabled_inp.first.input_value() if disabled_inp.count() > 0 else cell.inner_text()
+                val = parse_numeric_str(raw_2024)
+                if val != 0.0:
+                    prior_val = val
+                    break
+            if prior_val != 0.0:
+                print(f"[DEBUG 2024] {first_cell} -> 2024={prior_val}")
+            current_bucket[first_cell] = (editable.first, prior_val)
     return sections
-
 
 def get_table_total(page: Page, row_label: str) -> float:
     pattern = re.compile(rf"^\s*{re.escape(row_label)}\s*$", re.IGNORECASE)
@@ -74,69 +147,260 @@ def get_table_total(page: Page, row_label: str) -> float:
 def fill_balance_sheet(page: Page, items: list):
     page.locator("tr", has_text="Statement of Financial Position Logic").wait_for(state="visible", timeout=15000)
     sections = parse_sijilat_sections(page)
+    nonzero_2024 = sum(1 for sec in sections.values() for _, p24 in sec.values() if p24 != 0.0)
+    print(f"[2024 CHECK] Sijilat loaded {nonzero_2024} non-zero 2024 comparative rows.")
+    if nonzero_2024 == 0:
+        print("[WARN] 2024 column is all 0s (likely opened via 'Edit' from Review screen); synonym alignment skipped.")
+    target_amounts: dict[str, dict[str, float]] = {sec: {} for sec in sections}
 
     for item in items:
         bucket = sections.get(item.section, {})
         if not bucket:
             raise RuntimeError(f"Section '{item.section}' not found. Parsed: {list(sections.keys())}")
 
-        target_input = None
         matched_label = None
-        for live_label, inp in bucket.items():
+        for live_label in bucket:
             if live_label.lower() == item.sijilat_label.lower():
-                target_input = inp
                 matched_label = live_label
                 break
 
-        if target_input is None:
+        if matched_label is None:
             close = difflib.get_close_matches(item.sijilat_label, list(bucket.keys()), n=1, cutoff=0.75)
             if close:
                 matched_label = close[0]
-                target_input = bucket[matched_label]
 
-        if target_input is None:
+        if matched_label is None:
             raise RuntimeError(f"Could not locate '{item.sijilat_label}' inside '{item.section}'.")
 
-        actual_box_val = enter_numeric_value(target_input, item.amount)
-        print(f"Filled [{item.section}] {matched_label} -> box shows '{actual_box_val}'")
+        # Snap to the prior-year (2024) Sijilat row if this row has 0 in 2024 and a synonym holds the 2024 balance
+        if bucket[matched_label][1] == 0.0:
+            for group in SYNONYM_GROUPS:
+                if matched_label in group:
+                    prior_matches = [
+                        lbl for lbl in group
+                        if lbl in bucket and bucket[lbl][1] != 0.0
+                    ]
+                    if len(prior_matches) == 1 and prior_matches[0] != matched_label:
+                        print(f"[ALIGN 2024] Redirecting '{matched_label}' -> '{prior_matches[0]}' to match 2024 comparative row")
+                        matched_label = prior_matches[0]
+                    break
 
+        target_amounts[item.section][matched_label] = round(
+            target_amounts[item.section].get(matched_label, 0.0) + item.amount, 2
+        )
+
+    # Write 2025 values and reset any stale non-zero boxes from prior runs to 0
+    for sec_name, rows_map in sections.items():
+        for lbl, (inp, _) in rows_map.items():
+            desired = target_amounts[sec_name].get(lbl, 0.0)
+            existing = parse_numeric_str(inp.input_value())
+            if desired != 0.0:
+                actual_box_val = enter_numeric_value(inp, desired)
+                print(f"Filled [{sec_name}] {lbl} -> box shows '{actual_box_val}'")
+            elif existing != 0.0:
+                enter_numeric_value(inp, 0)
+                print(f"Cleared stale [{sec_name}] {lbl} -> 0")
+
+    # Print full side-by-side 2025 vs 2024 comparison across every section
+    print("\n=== SIJILAT BALANCE SHEET RECONCILIATION (2025 vs 2024) ===")
+    for sec_name, rows_map in sections.items():
+        active_rows = [
+            (lbl, target_amounts[sec_name].get(lbl, 0.0), prior_val)
+            for lbl, (_, prior_val) in rows_map.items()
+            if target_amounts[sec_name].get(lbl, 0.0) != 0.0 or prior_val != 0.0
+        ]
+        if active_rows:
+            print(f"[{sec_name}]")
+            for lbl, v25, v24 in active_rows:
+                flag = "  <-- CHECK ROW SHIFT" if (v25 == 0.0 or v24 == 0.0) else ""
+                print(f"  {lbl:<48} | 2025: {v25:>10,.2f} | 2024: {v24:>10,.2f}{flag}")
 
 def fill_income_statement(page: Page, items: list):
     page.locator("tr", has_text="Adminstrative Expenses").wait_for(state="visible", timeout=15000)
 
-    editable_rows = []
+    # List of (label, editable_input, prior_2024_value)
+    editable_rows: list[tuple[str, any, float]] = []
     rows = page.locator("table tr")
     for i in range(rows.count()):
         row = rows.nth(i)
+        cells = row.locator("td, th")
         editable = row.locator("input:not([disabled]):not([readonly])")
-        if editable.count() > 0:
-            label = " ".join(row.locator("td, th").first.inner_text().split()).strip()
-            editable_rows.append((label, editable.first))
+        if editable.count() > 0 and cells.count() > 0:
+            label = " ".join(cells.first.inner_text().split()).strip()
+            prior_val = 0.0
+            if cells.count() >= 3:
+                col_2024 = cells.nth(2)
+                inp_2024 = col_2024.locator("input")
+                raw_2024 = inp_2024.first.input_value() if inp_2024.count() > 0 else col_2024.inner_text()
+                prior_val = parse_numeric_str(raw_2024)
+            editable_rows.append((label, editable.first, prior_val))
 
+    row_targets: dict[int, float] = {}
     for item in items:
-        matches = [(lbl, inp) for lbl, inp in editable_rows if lbl.lower() == item.sijilat_label.lower()]
+        matches = [
+            (idx, lbl, inp, p24)
+            for idx, (lbl, inp, p24) in enumerate(editable_rows)
+            if lbl.lower() == item.sijilat_label.lower()
+        ]
 
         if not matches:
-            all_labels = [lbl for lbl, _ in editable_rows]
+            all_labels = [lbl for lbl, _, _ in editable_rows]
             close = difflib.get_close_matches(item.sijilat_label, all_labels, n=1, cutoff=0.75)
             if close:
-                matches = [(lbl, inp) for lbl, inp in editable_rows if lbl == close[0]]
+                matches = [
+                    (idx, lbl, inp, p24)
+                    for idx, (lbl, inp, p24) in enumerate(editable_rows)
+                    if lbl == close[0]
+                ]
 
         if not matches:
             raise RuntimeError(f"Could not locate P&L row '{item.sijilat_label}'.")
 
-        if len(matches) > 1 and "Expenses" in item.section:
-            matched_label, target_input = matches[-1]
-        else:
-            matched_label, target_input = matches[0]
+        chosen_idx, matched_label, _, _ = matches[-1] if (len(matches) > 1 and "Expenses" in item.section) else matches[0]
+        row_targets[chosen_idx] = round(row_targets.get(chosen_idx, 0.0) + item.amount, 2)
 
-        actual_box_val = enter_numeric_value(target_input, item.amount)
-        print(f"Filled [{item.section}] {matched_label} -> box shows '{actual_box_val}'")
+    for idx, (lbl, inp, _) in enumerate(editable_rows):
+        desired = row_targets.get(idx, 0.0)
+        existing = parse_numeric_str(inp.input_value())
+        if desired != 0.0:
+            actual_box_val = enter_numeric_value(inp, desired)
+            print(f"Filled [P&L] {lbl} -> box shows '{actual_box_val}'")
+        elif existing != 0.0:
+            enter_numeric_value(inp, 0)
+            print(f"Cleared stale [P&L] {lbl} -> 0")
+
+    print("\n=== SIJILAT INCOME STATEMENT RECONCILIATION (2025 vs 2024) ===")
+    for idx, (lbl, _, v24) in enumerate(editable_rows):
+        v25 = row_targets.get(idx, 0.0)
+        if v25 != 0.0 or v24 != 0.0:
+            flag = "  <-- CHECK ROW SHIFT" if (v25 == 0.0 or v24 == 0.0) else ""
+            print(f"  {lbl:<48} | 2025: {v25:>10,.2f} | 2024: {v24:>10,.2f}{flag}")
+
+def select_option_fuzzy(select_loc, target: str):
+    """Instant exact-or-substring dropdown selection (no 30s exact-match stall)."""
+    options = select_loc.locator("option").evaluate_all(
+        "els => els.map(o => ({val: o.value, text: o.innerText.trim()}))"
+    )
+    target_low = target.lower()
+
+    for opt in options:
+        if opt["text"].lower() == target_low:
+            select_loc.select_option(value=opt["val"])
+            return
+
+    for opt in options:
+        if target_low in opt["text"].lower():
+            select_loc.select_option(value=opt["val"])
+            return
+
+    raise RuntimeError(f"Could not match '{target}' in dropdown options: {[o['text'] for o in options]}")
 
 
-def run_sijilat_draft(data: SijilatSubmission):
+def upload_annual_report_pdf(page: Page, pdf_path: str):
+    """
+    Automates Step 3 (Upload Documents).
+    Scopes to '.modal-content' (not '.modal-body') so the modal footer's UPLOAD button is visible.
+    """
+    upload_ready_path = get_ready_upload_pdf(pdf_path)
+    print(f"\n--- Uploading Stored File: {upload_ready_path} ---")
+
+    # 1. Open the Attach Document modal
+    attach_btn = page.locator("button, input[type='button'], a").filter(
+        has_text=re.compile(r"(ATTACH|ADD)\s*DOCUMENT", re.IGNORECASE)
+    ).locator("visible=true").first
+    attach_btn.wait_for(state="visible", timeout=15000)
+    print("[UPLOAD 1/4] Clicking ATTACH DOCUMENT...")
+    attach_btn.click()
+    page.wait_for_timeout(1000)
+
+    # Locate the visible Document Type <select> containing 'Annual Report'
+    doc_select = None
+    for _ in range(15):
+        visible_selects = page.locator("select:visible")
+        for idx in range(visible_selects.count()):
+            cand = visible_selects.nth(idx)
+            opts = cand.locator("option").evaluate_all(
+                "els => els.map(o => o.innerText.trim().toLowerCase())"
+            )
+            if any("annual report" in o for o in opts):
+                doc_select = cand
+                break
+        if doc_select is not None:
+            break
+        page.wait_for_timeout(300)
+
+    if doc_select is None:
+        raise RuntimeError("Upload modal opened, but Document Type dropdown with 'Annual Report' was not found.")
+
+    # Match modal-content or role=dialog (NOT modal-body) so header, body, and footer are all included
+    modal = doc_select.locator("xpath=ancestor::*[contains(@class,'modal-content') or @role='dialog'][1]")
+    container = modal if modal.count() > 0 else page
+
+    # 2. Select 'Annual Report *' instantaneously by option value
+    print("[UPLOAD 2/4] Selecting 'Annual Report'...")
+    select_option_fuzzy(doc_select, "Annual Report")
+    page.wait_for_timeout(800)
+
+    # 3. Attach the stored PDF directly to <input type='file'>
+    print("[UPLOAD 3/4] Attaching PDF file...")
+    file_input = container.locator("input[type='file']").first
+    if file_input.count() == 0:
+        file_input = page.locator("input[type='file']").last
+
+    if file_input.count() > 0:
+        file_input.set_input_files(upload_ready_path)
+    else:
+        picker_trigger = container.locator("button, label, a, input[type='button']").filter(
+            has_text=re.compile(r"Choose\s*File|Browse|Select\s*File|Upload\s*File", re.IGNORECASE)
+        ).locator("visible=true").first
+        with page.expect_file_chooser(timeout=10000) as fc_info:
+            picker_trigger.click()
+        fc_info.value.set_files(upload_ready_path)
+
+    page.wait_for_timeout(1000)
+
+    # 4. Click the modal's confirm button (in modal-footer) unless attaching already auto-uploaded
+    uploaded_row = page.locator("table tr", has_text=re.compile(r"Annual Report", re.IGNORECASE)).first
+    if not uploaded_row.is_visible():
+        btn_pattern = re.compile(r"^\s*(UPLOAD|ATTACH|ADD|SAVE|SUBMIT|OK|CONFIRM)(\s+DOCUMENT|\s+FILE)?\s*$", re.IGNORECASE)
+        confirm_btn = container.locator("button, input[type='submit'], input[type='button'], a").filter(
+            has_text=btn_pattern
+        ).locator("visible=true").last
+
+        if confirm_btn.count() == 0:
+            confirm_btn = page.locator(".modal-footer button:visible, .modal-footer a:visible").last
+
+        if confirm_btn.count() == 0:
+            btn_texts = container.locator("button:visible, a:visible, input[type='button']:visible, input[type='submit']:visible").evaluate_all(
+                "els => els.map(e => (e.innerText || e.value || '').trim()).filter(Boolean)"
+            )
+            raise RuntimeError(f"Could not find modal confirm button. Visible buttons: {btn_texts}")
+
+        btn_label = (confirm_btn.inner_text() or confirm_btn.get_attribute("value") or "").strip()
+        print(f"[UPLOAD 4/4] Clicking '{btn_label}' (enabled={confirm_btn.is_enabled()})...")
+        confirm_btn.click()
+
+    uploaded_row.wait_for(state="visible", timeout=15000)
+    page.wait_for_timeout(800)
+
+    click_btn(page, "SAVE AND CONTINUE")
+    page.get_by_text("Review Application", exact=False).wait_for(state="visible", timeout=15000)
+
+def run_sijilat_draft(data: SijilatSubmission, pdf_path: str | None = None):
+    if pdf_path is None:
+        pdf_path = pick_pdf_file()
+
+    if not data.balance_sheet_items:
+        raise ValueError("No Balance Sheet items in extracted payload; aborting Sijilat fill.")
+
+    print("\n--- Extracted Payload Summary ---")
+    for item in data.balance_sheet_items:
+        print(f"  [BS]  {item.section} -> {item.sijilat_label}: {item.amount}")
+    for item in data.income_statement_items:
+        print(f"  [P&L] {item.section} -> {item.sijilat_label}: {item.amount}")
+
     with sync_playwright() as p:
-        browser = p.chromium.connect_over_cdp("http://localhost:9222")
+        browser = get_debug_browser(p)
         page = browser.contexts[0].pages[0]
 
         # Dismiss any alert modal if present
@@ -146,13 +410,16 @@ def run_sijilat_draft(data: SijilatSubmission):
             page.wait_for_timeout(400)
 
         # Detect which wizard screen is currently open so the script can resume from anywhere
-        on_cr_page = page.get_by_text("Commercial Registration Details", exact=False).count() > 0
-        on_details_page = page.get_by_text("Annual Report Details", exact=False).count() > 0
+        on_cr_page = (
+            page.locator("#itemService-A:visible").count() == 0
+            and page.get_by_text("Select Commercial Registration", exact=False).locator("visible=true").count() > 0
+        )
+        on_details_page = page.get_by_text("Annual Report Details", exact=False).locator("visible=true").count() > 0
         on_bs_page = page.locator("tr", has_text="Statement of Financial Position Logic").count() > 0
         on_pnl_page = page.locator("tr", has_text="Adminstrative Expenses").count() > 0
-        on_upload_page = page.get_by_text("Upload Documents", exact=False).count() > 0
+        on_upload_page = page.get_by_text("Upload Documents", exact=False).locator("visible=true").count() > 0
 
-        # Step 1: Select Service (only if not already inside Step 2 or Step 3)
+        # Step 1: Select Service
         if not any([on_cr_page, on_details_page, on_bs_page, on_pnl_page, on_upload_page]):
             if "annual-report/index.aspx" not in page.url:
                 annual_report_card = page.locator("h5.card-title", has_text=re.compile(r"^\s*Annual Report\s*$"))
@@ -175,14 +442,18 @@ def run_sijilat_draft(data: SijilatSubmission):
                 radio_sub.click(force=True)
                 page.wait_for_timeout(750)
 
-            click_btn(page, "SAVE AND CONTINUE")
+            # Click SAVE AND CONTINUE and verify Step 1 actually transitions
+            for _ in range(3):
+                click_btn(page, "SAVE AND CONTINUE")
+                page.wait_for_timeout(1000)
+                if page.locator("#itemService-A:visible").count() == 0:
+                    break
             on_cr_page = True
 
         # Step 2a: Search & Select CR
         if on_cr_page:
             print("\n--- Selecting Commercial Registration ---")
-            cr_input = page.get_by_placeholder("Commercial Registration Number").first
-            cr_input.wait_for(state="visible", timeout=15000)
+            cr_input = find_visible_cr_input(page)
             cr_input.fill(data.cr_number)
             click_btn(page, "SEARCH")
 
@@ -198,13 +469,19 @@ def run_sijilat_draft(data: SijilatSubmission):
         # Step 2b: Annual Report Details
         if on_details_page:
             print("\n--- Filling Annual Report Details ---")
-            page.locator("select").nth(0).wait_for(state="visible", timeout=15000)
-            page.locator("select").nth(0).select_option(label=data.financial_year)
-            page.locator("select").nth(1).select_option(label="TRUST CIRCLE FOR ACCOUNTING AND AUDIT SERVICES")
-            page.locator("select").nth(2).select_option(label="Bahrain Dinar")
-            page.locator("select").nth(3).select_option(label="Audited")
-            page.locator("select").nth(4).select_option(label=data.auditor_opinion)
-            page.get_by_text("Commercial Companies", exact=True).click()
+            selects = page.locator("select")
+            selects.nth(0).wait_for(state="visible", timeout=15000)
+
+            selects.nth(0).select_option(label=data.financial_year)
+            selects.nth(1).select_option(label="TRUST CIRCLE FOR ACCOUNTING AND AUDIT SERVICES")
+            selects.nth(2).select_option(label=data.currency)
+            selects.nth(3).select_option(label="Audited")
+            select_option_fuzzy(selects.nth(4), data.auditor_opinion)
+
+            comm_radio = page.get_by_text("Commercial Companies", exact=True)
+            if comm_radio.count() > 0 and comm_radio.first.is_visible():
+                comm_radio.first.click()
+
             click_btn(page, "SAVE AND CONTINUE")
             on_bs_page = True
 
@@ -229,21 +506,35 @@ def run_sijilat_draft(data: SijilatSubmission):
             fill_income_statement(page, data.income_statement_items)
             click_btn(page, "SAVE AND CONTINUE")
 
-        # Step 3: Open 'Attach Document' modal & pre-select 'Annual Report *' for the auditor
-        print("\n--- Opening Upload Documents Modal ---")
-        click_btn(page, "ATTACH DOCUMENT")
-        try:
-            doc_select = page.locator(".modal select, select").last
-            doc_select.wait_for(state="visible", timeout=5000)
-            doc_select.select_option(label="Annual Report *")
-        except Exception:
-            pass
+        # Step 3: Attach, upload, and advance to Review Application
+        upload_annual_report_pdf(page, pdf_path)
 
-        print("\n[DONE - HANDING OVER TO HUMAN AUDITOR]")
-        print("1. Drop/select the signed Audit Report PDF (< 2MB) in the modal.")
-        print("2. Click UPLOAD -> SAVE AND CONTINUE -> Review all figures -> SUBMIT.")
+        print("\n[DONE - READY FOR FINAL REVIEW]")
+        print("All figures and the Annual Report PDF have been uploaded.")
+        print("Review the summary on Sijilat and click SUBMIT when ready.")
+
+def pick_pdf_file() -> str:
+    if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]):
+        return os.path.abspath(sys.argv[1])
+
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    selected = filedialog.askopenfilename(
+        title="Select Client Audit Report PDF",
+        filetypes=[("PDF Files", "*.pdf")],
+    )
+    root.destroy()
+    if not selected:
+        raise SystemExit("No PDF selected. Exiting.")
+    return os.path.abspath(selected)
 
 
 if __name__ == "__main__":
-    submission_data = extract_sijilat_data()
-    run_sijilat_draft(submission_data)
+    import sys
+    import tkinter as tk
+    from tkinter import filedialog
+
+    pdf_path = pick_pdf_file()
+    submission_data = extract_sijilat_data(pdf_path)
+    run_sijilat_draft(submission_data, pdf_path)
