@@ -2,10 +2,10 @@
 
 
 a = Analysis(
-    ['C:/Users/Zephy/.gemini/antigravity/worktrees/BankPOS_aud/automate_excel_audit_tool/audit_gui.py'],
+    ['audit_gui.py'],
     pathex=[],
     binaries=[],
-    datas=[('C:/Users/Zephy/.gemini/antigravity/worktrees/BankPOS_aud/automate_excel_audit_tool/bank_pos_audit.py', '.')],
+    datas=[],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},
