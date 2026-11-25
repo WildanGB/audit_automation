@@ -9,3 +9,5 @@ data/
 *.csv
 *.pptx
 .cache/
+build/
+dist/
