@@ -7,3 +7,5 @@ data/
 *.docx
 *.xlsx
 *.csv
+build/
+dist/
