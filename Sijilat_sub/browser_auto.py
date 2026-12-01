@@ -2,6 +2,7 @@ import re
 import difflib
 from playwright.sync_api import sync_playwright, Page, Playwright, Browser
 from sem_map import extract_sijilat_data, SijilatSubmission, get_ready_upload_pdf
+from postpone_letter import PostponeLetter
 import subprocess
 import time
 
@@ -25,7 +26,8 @@ def get_debug_browser(p: Playwright) -> Browser:
 
 def click_btn(page: Page, label: str):
     pattern = re.compile(re.escape(label), re.IGNORECASE)
-    btn = page.locator("button, input[type='submit'], input[type='button'], a").filter(has_text=pattern).first
+    # First VISIBLE match, so a hidden button left in the DOM by another wizard step is never picked
+    btn = page.locator("button, input[type='submit'], input[type='button'], a").filter(has_text=pattern).locator("visible=true").first
     btn.wait_for(state="visible", timeout=15000)
     btn.scroll_into_view_if_needed()
     page.wait_for_timeout(250)
@@ -296,11 +298,14 @@ def select_option_fuzzy(select_loc, target: str):
     raise RuntimeError(f"Could not match '{target}' in dropdown options: {[o['text'] for o in options]}")
 
 
-def upload_annual_report_pdf(page: Page, pdf_path: str):
+def upload_annual_report_pdf(page: Page, pdf_path: str, doc_type: str = "Annual Report"):
     """
     Automates Step 3 (Upload Documents).
     Scopes to '.modal-content' (not '.modal-body') so the modal footer's UPLOAD button is visible.
+    doc_type is the Document Type option to pick ('Annual Report' or 'Postpone Letter').
     """
+    doc_type_low = doc_type.lower()
+    doc_type_pattern = re.compile(re.escape(doc_type), re.IGNORECASE)
     upload_ready_path = get_ready_upload_pdf(pdf_path)
     print(f"\n--- Uploading Stored File: {upload_ready_path} ---")
 
@@ -313,7 +318,7 @@ def upload_annual_report_pdf(page: Page, pdf_path: str):
     attach_btn.click()
     page.wait_for_timeout(1000)
 
-    # Locate the visible Document Type <select> containing 'Annual Report'
+    # Locate the visible Document Type <select> containing the wanted document type
     doc_select = None
     for _ in range(15):
         visible_selects = page.locator("select:visible")
@@ -322,7 +327,7 @@ def upload_annual_report_pdf(page: Page, pdf_path: str):
             opts = cand.locator("option").evaluate_all(
                 "els => els.map(o => o.innerText.trim().toLowerCase())"
             )
-            if any("annual report" in o for o in opts):
+            if any(doc_type_low in o for o in opts):
                 doc_select = cand
                 break
         if doc_select is not None:
@@ -330,15 +335,15 @@ def upload_annual_report_pdf(page: Page, pdf_path: str):
         page.wait_for_timeout(300)
 
     if doc_select is None:
-        raise RuntimeError("Upload modal opened, but Document Type dropdown with 'Annual Report' was not found.")
+        raise RuntimeError(f"Upload modal opened, but Document Type dropdown with '{doc_type}' was not found.")
 
     # Match modal-content or role=dialog (NOT modal-body) so header, body, and footer are all included
     modal = doc_select.locator("xpath=ancestor::*[contains(@class,'modal-content') or @role='dialog'][1]")
     container = modal if modal.count() > 0 else page
 
-    # 2. Select 'Annual Report *' instantaneously by option value
-    print("[UPLOAD 2/4] Selecting 'Annual Report'...")
-    select_option_fuzzy(doc_select, "Annual Report")
+    # 2. Select the document type (e.g. 'Annual Report *') instantaneously by option value
+    print(f"[UPLOAD 2/4] Selecting '{doc_type}'...")
+    select_option_fuzzy(doc_select, doc_type)
     page.wait_for_timeout(800)
 
     # 3. Attach the stored PDF directly to <input type='file'>
@@ -360,7 +365,7 @@ def upload_annual_report_pdf(page: Page, pdf_path: str):
     page.wait_for_timeout(1000)
 
     # 4. Click the modal's confirm button (in modal-footer) unless attaching already auto-uploaded
-    uploaded_row = page.locator("table tr", has_text=re.compile(r"Annual Report", re.IGNORECASE)).first
+    uploaded_row = page.locator("table tr", has_text=doc_type_pattern).first
     if not uploaded_row.is_visible():
         btn_pattern = re.compile(r"^\s*(UPLOAD|ATTACH|ADD|SAVE|SUBMIT|OK|CONFIRM)(\s+DOCUMENT|\s+FILE)?\s*$", re.IGNORECASE)
         confirm_btn = container.locator("button, input[type='submit'], input[type='button'], a").filter(
@@ -401,7 +406,7 @@ def run_sijilat_draft(data: SijilatSubmission, pdf_path: str | None = None):
 
     with sync_playwright() as p:
         browser = get_debug_browser(p)
-        page = browser.contexts[0].pages[0]
+        page = get_sijilat_page(browser)
 
         # Dismiss any alert modal if present
         ok_btn = page.locator("button, a").filter(has_text=re.compile(r"^\s*OK\s*$", re.IGNORECASE))
@@ -512,6 +517,510 @@ def run_sijilat_draft(data: SijilatSubmission, pdf_path: str | None = None):
         print("\n[DONE - READY FOR FINAL REVIEW]")
         print("All figures and the Annual Report PDF have been uploaded.")
         print("Review the summary on Sijilat and click SUBMIT when ready.")
+
+# ----------------------------------------------------------------------------------------------
+# Postpone / Extension letter flow
+#   Step 1: Annual Report service -> 'Annual Report Postpone Letter'
+#   Step 2: CR search + select, Multinational Enterprise = No, Year + Audit firm
+#   Step 3: Upload the letter as 'Postpone Letter', then stop on Review and Submit
+# ----------------------------------------------------------------------------------------------
+ESERVICES_URL = "https://www.sijilat.bh/my-account/Eservices.aspx"
+SIJILAT_HOST = "sijilat.bh"
+AUDIT_FIRM_NAME = "TRUST CIRCLE FOR ACCOUNTING AND AUDIT SERVICES"
+POSTPONE_SERVICE_LABEL = "Annual Report Postpone Letter"
+POSTPONE_DOC_TYPE = "Postpone Letter"
+POSTPONE_SERVICE_RADIO = "#itemService-P"  # Submission is #itemService-A, Status Enquiry (the default) is #itemService-E
+PART_OF_MULTINATIONAL = False  # answer to 'Does the company constitute a part of a Multinational Enterprise?'
+
+_ATTACH_BTN_RE = re.compile(r"(ATTACH|ADD)\s*DOCUMENT", re.IGNORECASE)
+_SAVE_CONTINUE_RE = re.compile(r"SAVE AND CONTINUE", re.IGNORECASE)
+_CR_PLACEHOLDER_RE = re.compile(r"Commercial Registration|CR\s*No|CR\s*Number", re.IGNORECASE)
+
+
+_SERVICE_RADIOS_JS = """() => [...document.querySelectorAll("input[type='radio']")].map((r, i) => {
+    const b = r.getBoundingClientRect();
+    const lab = r.id ? document.querySelector('label[for="' + r.id + '"]') : null;
+    return {idx: i, id: r.id, name: r.name, value: r.value, checked: r.checked,
+            x: b.x, y: b.y, w: b.width, h: b.height,
+            label_for_text: lab ? lab.innerText.replace(/\\s+/g, ' ').trim() : ''};
+})"""
+
+
+_LOGIN_BTN_RE = re.compile(r"^\s*(lock\s*)?(E-KEY\s*2\.0\s*|GCC\s*)?LOG\s*IN\s*$", re.IGNORECASE)
+
+
+def get_sijilat_page(browser: Browser) -> Page:
+    """
+    Returns the Sijilat tab the user is looking at, brought to the front.
+
+    browser.contexts[0].pages[0] is just the first tab Chrome opened. With several tabs open it is usually a
+    background tab, and Chrome pauses animation frames in background tabs, so Playwright's
+    'visible, enabled and stable' check on a click never finishes (Locator.click: Timeout 30000ms exceeded).
+    """
+    pages = [pg for ctx in browser.contexts for pg in ctx.pages]
+
+    def visibility(pg: Page) -> str:
+        try:
+            return pg.evaluate("document.visibilityState")
+        except Exception:
+            return "unknown"
+
+    sijilat = [pg for pg in pages if SIJILAT_HOST in pg.url]
+    front = [pg for pg in sijilat if visibility(pg) == "visible"]
+    if front:
+        page = front[-1]
+    elif sijilat:
+        page = sijilat[-1]
+    else:
+        page = browser.contexts[0].new_page()
+        page.goto(ESERVICES_URL)
+    page.bring_to_front()
+    page.wait_for_timeout(300)
+    print(f"[TAB] Using Sijilat tab: {page.url.split('?')[0]}  ({len(pages)} tab(s) open)")
+    return page
+
+
+def raise_if_logged_out(page: Page):
+    """Sijilat shows LOGIN / E-KEY 2.0 LOGIN buttons only when the session has expired."""
+    login_btns = page.locator("button, a").filter(has_text=_LOGIN_BTN_RE).locator("visible=true")
+    if login_btns.count() > 0:
+        raise RuntimeError(
+            "Sijilat is logged out in the automation Chrome window (the session has expired).\n"
+            "Log in again with eKey in that window, then click '1. Extract & Start Sijilat' again."
+        )
+
+
+def _visible_save_continue(page: Page):
+    return page.locator("button, input[type='submit'], input[type='button'], a").filter(
+        has_text=_SAVE_CONTINUE_RE
+    ).locator("visible=true")
+
+
+def _select_postpone_service(page: Page):
+    """
+    Ticks 'Annual Report Postpone Letter' on Step 1 the same way the annual-report flow ticks '#itemService-A':
+    a forced click on the radio <input> itself ('#itemService-P'). The label text is never clicked -- on
+    Sijilat the labels are not wired to their radios, so clicking the text does nothing. The result is
+    verified from the page: the radio is checked, SAVE AND CONTINUE is showing, and the default Status
+    Enquiry search form ('Start Your Search') is gone.
+    """
+    status_form = page.get_by_text("Start Your Search", exact=False).locator("visible=true")
+    save_btn = _visible_save_continue(page)
+
+    # Primary path -- identical to the annual-report flow, just with the Postpone radio's id.
+    # Status Enquiry is ticked by default and shows no SAVE AND CONTINUE button until this radio is clicked.
+    radio_p = page.locator(POSTPONE_SERVICE_RADIO)
+    try:
+        radio_p.wait_for(state="visible", timeout=15000)
+    except Exception:
+        radio_p = None
+    if radio_p is not None:
+        for _ in range(12):
+            if radio_p.is_checked() and save_btn.count() > 0 and status_form.count() == 0:
+                print(f"Service option selected -> radio {POSTPONE_SERVICE_RADIO}")
+                return
+            radio_p.click(force=True)
+            page.wait_for_timeout(750)
+        print(f"[WARN] Clicking {POSTPONE_SERVICE_RADIO} did not take effect; trying the radio next to the label text...")
+
+    # Fallback if Sijilat ever renames the radio: the radio sitting immediately left of the label text
+    pattern = re.compile(rf"^\s*{re.escape(POSTPONE_SERVICE_LABEL)}\s*$", re.IGNORECASE)
+    text_el = page.get_by_text(pattern).locator("visible=true").first
+    text_el.wait_for(state="visible", timeout=15000)
+    text_el.scroll_into_view_if_needed()
+    page.wait_for_timeout(300)
+
+    all_radios = page.locator("input[type='radio']")
+
+    def snapshot():
+        return page.evaluate(_SERVICE_RADIOS_JS)
+
+    def describe(info) -> str:
+        return ", ".join(
+            f"[{r['idx']}] id='{r['id']}' checked={r['checked']} x={r['x']:.0f} y={r['y']:.0f} label-for='{r['label_for_text']}'"
+            for r in info
+        )
+
+    def candidates():
+        """Radios on the same line as the text: the nearest one to its left first, then the rest (never Submission)."""
+        box = text_el.bounding_box()
+        if not box:
+            return [], None
+        text_cy = box["y"] + box["height"] / 2
+        row = [
+            r for r in snapshot()
+            if r["w"] > 0 and r["h"] > 0 and abs((r["y"] + r["h"] / 2) - text_cy) <= max(30, box["height"])
+        ]
+        service_group = [r for r in row if r["id"].lower().startswith("itemservice")]
+        if service_group:
+            row = service_group
+        left = sorted((r for r in row if r["x"] + r["w"] / 2 <= box["x"] + 5), key=lambda r: -r["x"])
+        ordered = left[:1] + [r for r in sorted(row, key=lambda r: r["x"]) if r not in left[:1]]
+        return [r for r in ordered if r["id"] != "itemService-A"], box
+
+    def is_postpone_selected(idx: int | None) -> bool:
+        if status_form.count() > 0 or save_btn.count() == 0:
+            return False
+        return idx is None or all_radios.nth(idx).is_checked()
+
+    for attempt in range(6):  # the page wires up its radio handlers a moment after it renders
+        cands, box = candidates()
+        for cand in cands:
+            if is_postpone_selected(cand["idx"]):
+                print(f"Service option selected -> radio #{cand['id'] or cand['idx']}")
+                return
+            all_radios.nth(cand["idx"]).click(force=True)
+            if _wait_until(page, lambda: is_postpone_selected(cand["idx"]), timeout_ms=2500, step_ms=250):
+                print(f"Service option selected -> radio #{cand['id'] or cand['idx']}")
+                return
+            if all_radios.nth(cand["idx"]).is_checked() and status_form.count() > 0:
+                continue  # this circle belongs to Status Enquiry; try the next one
+
+        if not cands and box:
+            # Custom-drawn radio with no measurable <input>: click where the circle is drawn, left of the text
+            page.mouse.click(max(box["x"] - 22, 1), box["y"] + box["height"] / 2)
+            if _wait_until(page, lambda: is_postpone_selected(None), timeout_ms=2500, step_ms=250):
+                print("Service option selected -> clicked the circle left of the label")
+                return
+        page.wait_for_timeout(750)
+
+    raise RuntimeError(
+        "Could not select the 'Annual Report Postpone Letter' service option on Step 1.\n"
+        f"Status Enquiry form showing: {status_form.count() > 0} | SAVE AND CONTINUE showing: {save_btn.count() > 0}\n"
+        f"Radios on page: {describe(snapshot())}"
+    )
+
+
+def _on_postpone_step1(page: Page) -> bool:
+    pattern = re.compile(rf"^\s*{re.escape(POSTPONE_SERVICE_LABEL)}\s*$", re.IGNORECASE)
+    return page.get_by_text(pattern).locator("visible=true").count() > 0
+
+
+def _on_postpone_step2(page: Page) -> bool:
+    """Step 2 of the postpone wizard: CR search box and the Multinational Enterprise question on one page."""
+    return (
+        not _on_postpone_step1(page)
+        and page.get_by_placeholder(_CR_PLACEHOLDER_RE).locator("visible=true").count() > 0
+        and page.get_by_text("Multinational Enterprise", exact=False).locator("visible=true").count() > 0
+    )
+
+
+def _on_upload_step(page: Page) -> bool:
+    return (
+        page.locator("button, input[type='button'], a").filter(has_text=_ATTACH_BTN_RE).locator("visible=true").count()
+        > 0
+    )
+
+
+def _wait_until(page: Page, check, timeout_ms: int = 15000, step_ms: int = 400) -> bool:
+    waited = 0
+    while waited <= timeout_ms:
+        if check():
+            return True
+        page.wait_for_timeout(step_ms)
+        waited += step_ms
+    return False
+
+
+def _find_select_with_option(page: Page, option_pattern: re.Pattern, timeout_ms: int = 15000):
+    """Returns the first visible, enabled <select> that has an option matching the pattern (waits for AJAX fills)."""
+    waited = 0
+    while waited <= timeout_ms:
+        visible_selects = page.locator("select:visible:not([disabled])")
+        for idx in range(visible_selects.count()):
+            cand = visible_selects.nth(idx)
+            texts = cand.locator("option").evaluate_all("els => els.map(o => o.innerText.trim())")
+            if any(option_pattern.search(t) for t in texts):
+                return cand
+        page.wait_for_timeout(400)
+        waited += 400
+    return None
+
+
+def _selected_text(select_loc) -> str:
+    return select_loc.evaluate("s => s.selectedIndex >= 0 ? s.options[s.selectedIndex].innerText.trim() : ''")
+
+
+def _set_multinational_answer(page: Page, is_multinational: bool):
+    """Ticks Yes/No under 'Does the company constitute a part of a Multinational Enterprise?'."""
+    wanted = "yes" if is_multinational else "no"
+    by_id = page.locator(f"#isPartOfMultinational-{wanted}")
+    if by_id.count() > 0:
+        if not by_id.first.is_checked():
+            by_id.first.click(force=True)
+            page.wait_for_timeout(500)
+        if by_id.first.is_checked():
+            print(f"Multinational Enterprise -> {wanted.title()}")
+            return
+    radios = page.locator(
+        "xpath=(//*[contains(normalize-space(text()),'Multinational Enterprise')])[last()]"
+        "/following::input[@type='radio'][position()<=2]"
+    )
+    for idx in range(radios.count()):
+        radio = radios.nth(idx)
+        label = radio.evaluate(
+            """r => {
+                const byFor = r.id ? document.querySelector('label[for="' + r.id + '"]') : null;
+                const lbl = byFor || r.closest('label') || r.nextElementSibling || r.parentElement;
+                return ((lbl && lbl.innerText) || r.value || '').trim().toLowerCase();
+            }"""
+        )
+        if label == wanted or label.startswith(wanted):
+            if radio.is_checked():
+                print(f"Multinational Enterprise: '{wanted.title()}' already selected.")
+                return
+            radio.click(force=True)
+            page.wait_for_timeout(500)
+            if not radio.is_checked():
+                radio_id = radio.get_attribute("id")
+                if radio_id:
+                    page.locator(f"label[for='{radio_id}']").first.click()
+                    page.wait_for_timeout(500)
+            if radio.is_checked():
+                print(f"Multinational Enterprise: selected '{wanted.title()}'.")
+                return
+            break
+    print(f"[CHECK] Could not find the Multinational Enterprise Yes/No option; please confirm it is set to '{wanted.title()}'.")
+
+
+def _unfilled_fields(page: Page) -> list[str]:
+    """Lists visible, enabled dropdowns still on their 'Select ...' placeholder, so a new Sijilat field is reported by name."""
+    return page.evaluate(
+        """() => {
+            const visible = e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
+            const nameOf = e => {
+                const byFor = e.id ? document.querySelector('label[for="' + e.id + '"]') : null;
+                const lbl = byFor || e.closest('label');
+                const txt = (lbl && lbl.innerText) || e.placeholder || e.getAttribute('aria-label') || e.name || e.id || e.tagName;
+                return txt.replace(/\\s+/g, ' ').trim();
+            };
+            const out = [];
+            document.querySelectorAll('select').forEach(e => {
+                if (!visible(e) || e.disabled || e.readOnly) return;
+                if (e.tagName === 'SELECT') {
+                    if (e.options.length > 1 && e.selectedIndex <= 0 && /^\\s*(select|choose|--|$)/i.test(e.options[0].innerText))
+                        out.push('dropdown: ' + (nameOf(e) || e.options[0].innerText.trim()));
+                }
+            });
+            return out;
+        }"""
+    )
+
+
+def _visible_validation_messages(page: Page) -> list[str]:
+    return page.evaluate(
+        """() => {
+            const visible = e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
+            const sel = '.invalid-feedback, .text-danger, .error, .field-validation-error, .alert-danger, .validation-summary-errors, [role="alert"]';
+            const out = new Set();
+            document.querySelectorAll(sel).forEach(e => {
+                const t = (e.innerText || '').replace(/\\s+/g, ' ').trim();
+                if (visible(e) && t.length > 2 && t !== '*') out.add(t.slice(0, 200));
+            });
+            return [...out];
+        }"""
+    )
+
+
+def _popup_message(page: Page) -> str:
+    """Text of a visible Sijilat (SweetAlert) popup, e.g. 'This CR has already applied for postponement twice'."""
+    popup = page.locator(".swal2-popup:visible")
+    if popup.count() == 0:
+        return ""
+    return " ".join(popup.first.inner_text().split())
+
+
+def _launch_annual_report_service(page: Page):
+    """Opens the Annual Report wizard from wherever the tab is: its landing page, E-Services, or anywhere else."""
+    launch_btn = page.locator("a, button").filter(has_text=re.compile(r"^\s*Launch Service", re.IGNORECASE)).locator(
+        "visible=true"
+    )
+    on_annual_landing = (
+        "landing-page.aspx" in page.url
+        and page.get_by_text(re.compile(r"Annual Financial Report|Annual Report", re.IGNORECASE))
+        .locator("visible=true")
+        .count()
+        > 0
+        and launch_btn.count() > 0
+    )
+
+    if not on_annual_landing:
+        card = page.locator("h5.card-title", has_text=re.compile(r"^\s*Annual Report\s*$")).locator("visible=true")
+        if card.count() == 0:
+            page.goto(ESERVICES_URL)
+            page.wait_for_load_state("domcontentloaded")
+            page.wait_for_timeout(1000)
+        raise_if_logged_out(page)
+        try:
+            card.first.wait_for(state="visible", timeout=20000)
+        except Exception:
+            raise RuntimeError(f"The 'Annual Report' service card was not found on {page.url.split('?')[0]}.")
+        print("Opening the Annual Report service...")
+        card.first.scroll_into_view_if_needed()
+        card.first.click()
+        launch_btn.first.wait_for(state="visible", timeout=20000)
+
+    raise_if_logged_out(page)
+    print("Clicking LAUNCH SERVICE...")
+    launch_btn.first.scroll_into_view_if_needed()
+    launch_btn.first.click()
+    page.wait_for_url("**/annual-report/index.aspx**", timeout=20000)
+
+
+def run_sijilat_postpone(data: PostponeLetter, pdf_path: str):
+    """Files a Postpone/Extension letter up to the Review and Submit screen (never clicks SUBMIT)."""
+    print("\n--- Postpone Letter Summary ---")
+    print(f"  Company : {data.company_name}")
+    print(f"  CR      : {data.cr_full}  (searching Sijilat for {data.cr_number})")
+    print(f"  Year    : {data.financial_year}" + (f"  (year end {data.financial_year_end})" if data.financial_year_end else ""))
+    if data.expected_completion_date:
+        print(f"  Audit report expected by: {data.expected_completion_date}")
+
+    with sync_playwright() as p:
+        browser = get_debug_browser(p)
+        page = get_sijilat_page(browser)
+        raise_if_logged_out(page)
+
+        # Dismiss any alert modal if present
+        ok_btn = page.locator("button, a").filter(has_text=re.compile(r"^\s*OK\s*$", re.IGNORECASE))
+        if ok_btn.count() > 0 and ok_btn.first.is_visible():
+            ok_btn.first.click()
+            page.wait_for_timeout(400)
+
+        # Step 1: Select Service. Anything other than Step 1/Step 2 of this wizard (e.g. the previous
+        # letter's review screen) starts a fresh application, so one company's draft is never reused for another.
+        on_step2 = _on_postpone_step2(page)
+        if not on_step2:
+            if not _on_postpone_step1(page):
+                _launch_annual_report_service(page)
+
+            print("\n--- Selecting 'Annual Report Postpone Letter' ---")
+            _select_postpone_service(page)
+
+            # Click SAVE AND CONTINUE and verify Step 1 actually transitions
+            for _ in range(3):
+                if _visible_save_continue(page).count() == 0:
+                    break  # already left Step 1
+                click_btn(page, "SAVE AND CONTINUE")
+                if _wait_until(page, lambda: not _on_postpone_step1(page), timeout_ms=5000):
+                    break
+            if not _wait_until(page, lambda: _on_postpone_step2(page), timeout_ms=15000):
+                raise RuntimeError(
+                    "After choosing 'Annual Report Postpone Letter', the CR search page did not open. "
+                    f"URL={page.url}"
+                )
+
+        # Step 2a: Search & Select CR
+        print("\n--- Selecting Commercial Registration ---")
+        cr_input = find_visible_cr_input(page)
+        cr_input.fill(data.cr_number)
+        click_btn(page, "SEARCH")
+
+        any_cr_row = page.locator("table tr", has_text=data.cr_number).first
+        try:
+            any_cr_row.wait_for(state="visible", timeout=15000)
+        except Exception:
+            raise RuntimeError(
+                f"CR {data.cr_number} did not appear in Sijilat's search results. Check the CR in the letter, "
+                "and that this company is linked to your Sijilat account."
+            )
+        exact_row = page.locator("table tr", has_text=data.cr_full).first
+        cr_row = exact_row if exact_row.count() > 0 and exact_row.is_visible() else any_cr_row
+        print(f"Selecting row: {' | '.join(cr_row.inner_text().split())}")
+
+        cr_row.locator("td").first.click()
+        page.wait_for_timeout(500)
+        row_radio = cr_row.locator("input[type='radio'], input[type='checkbox']")
+        if row_radio.count() > 0 and not row_radio.first.is_checked():
+            row_radio.first.click(force=True)
+            page.wait_for_timeout(500)
+
+        # The annual-report flow needs a 'SELECT COMMERCIAL REGISTRATION' click; do it here too if the button exists
+        select_cr_btn = page.locator("button, input[type='submit'], input[type='button'], a").filter(
+            has_text=re.compile(r"SELECT COMMERCIAL REGISTRATION", re.IGNORECASE)
+        ).locator("visible=true")
+        if _wait_until(page, lambda: select_cr_btn.count() > 0, timeout_ms=6000):
+            select_cr_btn.first.click()
+            page.get_by_text("Selected Commercial Registration", exact=False).locator("visible=true").first.wait_for(
+                state="visible", timeout=15000
+            )
+        # Selecting a CR makes Sijilat load its year end and reset the Year dropdown; let that finish first
+        fye_loaded = page.get_by_placeholder(re.compile(r"Financial Year End", re.IGNORECASE)).locator("visible=true")
+        _wait_until(page, lambda: fye_loaded.count() > 0 and fye_loaded.first.input_value().strip() != "", timeout_ms=6000)
+        page.wait_for_timeout(1000)
+
+        # Step 2b: Multinational Enterprise + Annual Report Details
+        print("\n--- Filling Annual Report Details ---")
+        _set_multinational_answer(page, PART_OF_MULTINATIONAL)
+
+        year_select = _find_select_with_option(page, re.compile(r"^\s*20\d{2}\s*$"))
+        if year_select is None:
+            raise RuntimeError("Could not find the Year dropdown under Annual Report Details.")
+        year_options = year_select.locator("option").evaluate_all("els => els.map(o => o.innerText.trim())")
+        if data.financial_year not in year_options:
+            raise RuntimeError(
+                f"Year {data.financial_year} is not offered by Sijilat for CR {data.cr_number} "
+                f"(available: {[o for o in year_options if o[:2] == '20']}). "
+                "The annual report or a postpone letter for that year may already have been filed."
+            )
+        select_option_fuzzy(year_select, data.financial_year)
+        page.wait_for_timeout(800)
+        print(f"Year -> {_selected_text(year_select)}")
+
+        firm_select = _find_select_with_option(page, re.compile(r"TRUST\s+CIRCLE", re.IGNORECASE))
+        if firm_select is None:
+            raise RuntimeError(f"Could not find '{AUDIT_FIRM_NAME}' in the Audit firm dropdown.")
+        select_option_fuzzy(firm_select, AUDIT_FIRM_NAME)
+        page.wait_for_timeout(800)
+        print(f"Audit firm -> {_selected_text(firm_select)}")
+
+        # Sijilat sets the Year itself when a CR is selected, so make sure our choice is still there
+        for _ in range(3):
+            if _selected_text(year_select) == data.financial_year:
+                break
+            print(f"[WARN] Year dropdown changed to '{_selected_text(year_select)}'; setting {data.financial_year} again.")
+            select_option_fuzzy(year_select, data.financial_year)
+            page.wait_for_timeout(1000)
+        if _selected_text(year_select) != data.financial_year:
+            raise RuntimeError(f"Sijilat keeps resetting the Year dropdown to '{_selected_text(year_select)}'.")
+
+        # Cross-check Sijilat's own (read-only) Financial Year End against the letter
+        fye_box = page.get_by_placeholder(re.compile(r"Financial Year End", re.IGNORECASE)).locator("visible=true")
+        if fye_box.count() > 0:
+            site_fye = fye_box.first.input_value().strip()
+            if site_fye:
+                print(f"Financial Year End on Sijilat -> {site_fye}")
+                if data.financial_year_end and re.sub(r"\D", "", site_fye)[:4] != re.sub(r"\D", "", data.financial_year_end):
+                    print(
+                        f"[CHECK] Sijilat's Financial Year End ({site_fye}) differs from the letter "
+                        f"({data.financial_year_end}). Confirm the year before submitting."
+                    )
+
+        leftovers = _unfilled_fields(page)
+        for field in leftovers:
+            print(f"[CHECK] Field left empty on Annual Report Details -> {field}")
+
+        click_btn(page, "SAVE AND CONTINUE")
+        _wait_until(page, lambda: _on_upload_step(page) or bool(_popup_message(page)), timeout_ms=20000)
+        popup_text = _popup_message(page)
+        if popup_text and not _on_upload_step(page):
+            raise RuntimeError(
+                f"Sijilat refused the postpone request for CR {data.cr_full}, year {data.financial_year}:\n{popup_text}"
+            )
+        if not _on_upload_step(page):
+            raise RuntimeError(
+                "Sijilat did not move on to Upload Documents after the Annual Report Details step.\n"
+                f"Messages on page: {_visible_validation_messages(page) or 'none found'}\n"
+                f"Fields still empty: {leftovers or 'none found'}"
+            )
+
+        # Step 3: Attach the letter as 'Postpone Letter', upload, and advance to Review and Submit
+        upload_annual_report_pdf(page, pdf_path, doc_type=POSTPONE_DOC_TYPE)
+
+        print("\n[DONE - READY FOR FINAL REVIEW]")
+        print(f"{data.letter_type} letter for {data.company_name} (CR {data.cr_full}, year {data.financial_year}) is uploaded.")
+        print("Review the summary on Sijilat and click SUBMIT when ready.")
+
 
 def pick_pdf_file() -> str:
     if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]):

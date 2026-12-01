@@ -9,9 +9,13 @@ import tkinter as tk
 from tkinter import filedialog, scrolledtext, messagebox
 from playwright.sync_api import sync_playwright
 from sem_map import extract_sijilat_data, CACHE_DIR
+from postpone_letter import extract_postpone_letter, looks_like_postpone_letter
 import browser_auto
 
 LAST_DIR_FILE = os.path.join(CACHE_DIR, "last_dir.txt")
+
+DOC_ANNUAL_REPORT = "Annual Report"
+DOC_POSTPONE_LETTER = "Postpone / Extension Letter"
 
 
 class AutomationTerminated(BaseException):
@@ -42,11 +46,12 @@ class SijilatApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("Trust Circle — Sijilat Annual Report Assistant")
-        self.root.geometry("740x500")
+        self.root.geometry("740x530")
         self.root.resizable(False, False)
 
         self.pdf_path = tk.StringVar()
         self.year_override = tk.StringVar(value="Auto (from PDF)")
+        self.doc_type = tk.StringVar(value=DOC_ANNUAL_REPORT)
         self.login_confirmed = threading.Event()
         self.stop_event = threading.Event()
         self.worker_thread: threading.Thread | None = None
@@ -55,7 +60,7 @@ class SijilatApp:
         tk.Label(root, text="Sijilat Annual Report Automation", font=("Segoe UI", 14, "bold")).pack(pady=(14, 4))
         tk.Label(
             root,
-            text="Extracts audited financial statements and populates Sijilat up to document upload.",
+            text="Files audited financial statements or postpone/extension letters on Sijilat, up to the review page.",
             fg="#555",
         ).pack()
 
@@ -65,6 +70,15 @@ class SijilatApp:
         tk.Entry(file_frame, textvariable=self.pdf_path, state="readonly", width=70).pack(
             side="left", padx=(0, 8), ipady=4
         )
+
+        # Document Type Row (pre-selected automatically when a PDF is chosen; can be changed by hand)
+        type_frame = tk.Frame(root)
+        type_frame.pack(fill="x", padx=20, pady=(0, 8))
+        tk.Label(type_frame, text="Document:", fg="#444").pack(side="left")
+        for doc_label in (DOC_ANNUAL_REPORT, DOC_POSTPONE_LETTER):
+            tk.Radiobutton(type_frame, text=doc_label, variable=self.doc_type, value=doc_label).pack(
+                side="left", padx=(8, 0)
+            )
 
         # Year Override Row (keep on 'Auto (from PDF)' for normal filings)
         opt_frame = tk.Frame(root)
@@ -137,12 +151,13 @@ class SijilatApp:
 
         path = filedialog.askopenfilename(
             initialdir=start_dir,
-            title="Select Signed Audit Report PDF",
+            title="Select Signed Audit Report or Postpone/Extension Letter PDF",
             filetypes=[("PDF Files", "*.pdf")],
         )
         if path:
             abs_path = os.path.abspath(path)
             self.pdf_path.set(abs_path)
+            self.doc_type.set(DOC_POSTPONE_LETTER if looks_like_postpone_letter(abs_path) else DOC_ANNUAL_REPORT)
             os.makedirs(CACHE_DIR, exist_ok=True)
             with open(LAST_DIR_FILE, "w", encoding="utf-8") as f:
                 f.write(os.path.dirname(abs_path))
@@ -213,19 +228,38 @@ class SijilatApp:
     def start_worker(self):
         pdf = self.pdf_path.get()
         if not pdf or not os.path.isfile(pdf):
-            messagebox.showwarning("Missing File", "Please select an audit report PDF first.")
+            messagebox.showwarning("Missing File", "Please select an audit report or postpone letter PDF first.")
             return
 
         self.stop_event.clear()
         self.run_btn.configure(state="disabled")
         self.term_btn.configure(state="normal")
-        self.worker_thread = threading.Thread(target=self.run_pipeline, args=(pdf,), daemon=True)
+        doc_type = self.doc_type.get()
+        self.worker_thread = threading.Thread(target=self.run_pipeline, args=(pdf, doc_type), daemon=True)
         self.worker_thread.start()
 
-    def run_pipeline(self, pdf: str):
+    def run_postpone_pipeline(self, pdf: str):
+        """Postpone/Extension letter: parsed locally (no Gemini), then filed up to the review page."""
+        letter = extract_postpone_letter(pdf)
+
+        chosen_year = self.year_override.get()
+        if chosen_year != "Auto (from PDF)":
+            print(f"[TEST OVERRIDE] Overriding extracted year ({letter.financial_year}) -> {chosen_year}")
+            letter.financial_year = chosen_year
+
+        self.check_cancelled()
+        self.ensure_chrome_ready()
+        self.check_cancelled()
+        browser_auto.run_sijilat_postpone(letter, pdf)
+
+    def run_pipeline(self, pdf: str, doc_type: str = DOC_ANNUAL_REPORT):
         try:
-            print(f"=== Processing: {os.path.basename(pdf)} ===")
+            print(f"=== Processing ({doc_type}): {os.path.basename(pdf)} ===")
             self.check_cancelled()
+            if doc_type == DOC_POSTPONE_LETTER:
+                self.run_postpone_pipeline(pdf)
+                return
+
             submission_data = extract_sijilat_data(pdf)
 
             chosen_year = self.year_override.get()
