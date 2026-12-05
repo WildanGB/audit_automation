@@ -1,28 +1,9 @@
 import re
 import difflib
-from playwright.sync_api import sync_playwright, Page, Playwright, Browser
+from playwright.sync_api import Page, Browser
 from sem_map import extract_sijilat_data, SijilatSubmission, get_ready_upload_pdf
 from postpone_letter import PostponeLetter
-import subprocess
-import time
-
-def get_debug_browser(p: Playwright) -> Browser:
-    """Connects to an existing debug Chrome session, or launches one and waits for eKey login."""
-    try:
-        return p.chromium.connect_over_cdp("http://localhost:9222")
-    except Exception:
-        chrome_path = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
-        subprocess.Popen([
-            chrome_path,
-            "--remote-debugging-port=9222",
-            r"--user-data-dir=C:\Temp\ChromeSijilat",
-            "https://www.sijilat.bh",
-        ])
-        time.sleep(3)
-        browser = p.chromium.connect_over_cdp("http://localhost:9222")
-        input("\n[ACTION REQUIRED] Log into Sijilat via eKey in the opened Chrome window, then press ENTER here to continue...")
-        return browser
-
+import browsers
 
 def click_btn(page: Page, label: str):
     pattern = re.compile(re.escape(label), re.IGNORECASE)
@@ -404,8 +385,7 @@ def run_sijilat_draft(data: SijilatSubmission, pdf_path: str | None = None):
     for item in data.income_statement_items:
         print(f"  [P&L] {item.section} -> {item.sijilat_label}: {item.amount}")
 
-    with sync_playwright() as p:
-        browser = get_debug_browser(p)
+    with browsers.connect() as browser:
         page = get_sijilat_page(browser)
 
         # Dismiss any alert modal if present
@@ -553,8 +533,8 @@ def get_sijilat_page(browser: Browser) -> Page:
     """
     Returns the Sijilat tab the user is looking at, brought to the front.
 
-    browser.contexts[0].pages[0] is just the first tab Chrome opened. With several tabs open it is usually a
-    background tab, and Chrome pauses animation frames in background tabs, so Playwright's
+    browser.contexts[0].pages[0] is just the first tab the browser opened. With several tabs open it is usually a
+    background tab, and browsers pause animation frames in background tabs, so Playwright's
     'visible, enabled and stable' check on a click never finishes (Locator.click: Timeout 30000ms exceeded).
     """
     pages = [pg for ctx in browser.contexts for pg in ctx.pages]
@@ -585,7 +565,7 @@ def raise_if_logged_out(page: Page):
     login_btns = page.locator("button, a").filter(has_text=_LOGIN_BTN_RE).locator("visible=true")
     if login_btns.count() > 0:
         raise RuntimeError(
-            "Sijilat is logged out in the automation Chrome window (the session has expired).\n"
+            f"Sijilat is logged out in the automation {browsers.selected} window (the session has expired).\n"
             "Log in again with eKey in that window, then click '1. Extract & Start Sijilat' again."
         )
 
@@ -876,8 +856,7 @@ def run_sijilat_postpone(data: PostponeLetter, pdf_path: str):
     if data.expected_completion_date:
         print(f"  Audit report expected by: {data.expected_completion_date}")
 
-    with sync_playwright() as p:
-        browser = get_debug_browser(p)
+    with browsers.connect() as browser:
         page = get_sijilat_page(browser)
         raise_if_logged_out(page)
 

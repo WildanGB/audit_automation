@@ -1,18 +1,17 @@
 import os
 import sys
-import time
 import ctypes
 import inspect
 import threading
-import subprocess
 import tkinter as tk
 from tkinter import filedialog, scrolledtext, messagebox
-from playwright.sync_api import sync_playwright
 from sem_map import extract_sijilat_data, CACHE_DIR
 from postpone_letter import extract_postpone_letter, looks_like_postpone_letter
 import browser_auto
+import browsers
 
 LAST_DIR_FILE = os.path.join(CACHE_DIR, "last_dir.txt")
+BROWSER_FILE = os.path.join(CACHE_DIR, "browser.txt")
 
 DOC_ANNUAL_REPORT = "Annual Report"
 DOC_POSTPONE_LETTER = "Postpone / Extension Letter"
@@ -46,12 +45,13 @@ class SijilatApp:
     def __init__(self, root: tk.Tk):
         self.root = root
         self.root.title("Trust Circle — Sijilat Annual Report Assistant")
-        self.root.geometry("740x530")
+        self.root.geometry("740x600")
         self.root.resizable(False, False)
 
         self.pdf_path = tk.StringVar()
         self.year_override = tk.StringVar(value="Auto (from PDF)")
         self.doc_type = tk.StringVar(value=DOC_ANNUAL_REPORT)
+        self.browser_name = tk.StringVar(value=self.load_browser_choice())
         self.login_confirmed = threading.Event()
         self.stop_event = threading.Event()
         self.worker_thread: threading.Thread | None = None
@@ -87,6 +87,16 @@ class SijilatApp:
         tk.OptionMenu(opt_frame, self.year_override, "Auto (from PDF)", "2026", "2025", "2024", "2023").pack(
             side="left", padx=(6, 0)
         )
+
+        # Browser Row (try another one if Sijilat misbehaves; each browser needs its own eKey login)
+        browser_frame = tk.Frame(root)
+        browser_frame.pack(fill="x", padx=20, pady=(0, 8))
+        tk.Label(browser_frame, text="Browser:", fg="#444").pack(side="left")
+        self.browser_buttons = []
+        for name in browsers.ALL_BROWSERS:
+            button = tk.Radiobutton(browser_frame, text=name, variable=self.browser_name, value=name)
+            button.pack(side="left", padx=(8, 0))
+            self.browser_buttons.append(button)
 
         tk.Button(file_frame, text="Browse PDF...", command=self.browse_pdf, width=14).pack(side="right")
 
@@ -141,6 +151,28 @@ class SijilatApp:
         sys.stdout = TextRedirector(self.log_box)
         sys.stderr = TextRedirector(self.log_box)
 
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    def load_browser_choice(self) -> str:
+        try:
+            with open(BROWSER_FILE, "r", encoding="utf-8") as f:
+                saved = f.read().strip()
+        except OSError:
+            saved = ""
+        return saved if saved in browsers.ALL_BROWSERS else browsers.CHROME
+
+    def on_close(self):
+        if browsers.firefox.is_open:
+            if not messagebox.askokcancel(
+                "Close Firefox too?",
+                "Closing this app also closes the Firefox window it opened.\n"
+                "If you still need to review or SUBMIT on Sijilat, press Cancel.",
+            ):
+                return
+            if not browsers.firefox.busy:
+                browsers.firefox.close()
+        self.root.destroy()
+
     def browse_pdf(self):
         start_dir = None
         if os.path.isfile(LAST_DIR_FILE):
@@ -183,47 +215,48 @@ class SijilatApp:
         self.stop_event.set()
         self.login_confirmed.set()
         print("\n[TERMINATING] Stopping automation...")
-        self._raise_in_worker()
+        # A running Firefox step watches stop_event itself (and may take a few seconds to notice)
+        if not browsers.firefox.busy:
+            self._raise_in_worker()
 
     def check_cancelled(self):
         if self.stop_event.is_set():
             raise AutomationTerminated()
 
-    def ensure_chrome_ready(self):
-        """Checks if debug Chrome is running on 9222; if not, launches it and waits for staff eKey login."""
+    def ensure_browser_ready(self):
+        """Makes sure the chosen browser's automation window is open; a new window waits for staff eKey login."""
         self.check_cancelled()
-        with sync_playwright() as p:
-            try:
-                b = p.chromium.connect_over_cdp("http://localhost:9222")
-                b.close()
+        name = browsers.selected
+        if name == browsers.FIREFOX:
+            if not browsers.firefox.ensure_open():
                 return
-            except Exception:
-                pass
-
-        self.check_cancelled()
-        chrome_paths = [
-            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
-            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
-        ]
-        chrome_exe = next((c for c in chrome_paths if os.path.isfile(c)), None)
-        if not chrome_exe:
-            raise FileNotFoundError("Google Chrome not found in standard Program Files directories.")
-
-        subprocess.Popen([
-            chrome_exe,
-            "--remote-debugging-port=9222",
-            r"--user-data-dir=C:\Temp\ChromeSijilat",
-            "https://www.sijilat.bh",
-        ])
-        time.sleep(2.5)
+        else:
+            if browsers.is_debug_running(name):
+                return
+            self.check_cancelled()
+            browsers.launch_chromium(name)
         self.check_cancelled()
 
-        print("\n[ACTION REQUIRED] Log into Sijilat via eKey in the Chrome window that just opened.")
+        print(f"\n[ACTION REQUIRED] Log into Sijilat via eKey in the {name} window that just opened.")
         print("Once you are on the Sijilat home/E-Services page, click '2. I've Logged In (Continue)' above.\n")
         self.login_confirmed.clear()
         self.root.after(0, lambda: self.login_btn.configure(state="normal"))
         self.login_confirmed.wait()
         self.check_cancelled()
+
+    def run_in_browser(self, step):
+        """Runs a Sijilat step on the thread the chosen browser needs."""
+        self.ensure_browser_ready()
+        self.check_cancelled()
+        if browsers.selected == browsers.FIREFOX:
+            browsers.firefox.run(
+                step,
+                stop_event=self.stop_event,
+                cancel_file=browser_auto.click_btn.__code__.co_filename,
+                cancel_exc=AutomationTerminated,
+            )
+        else:
+            step()
 
     def start_worker(self):
         pdf = self.pdf_path.get()
@@ -232,6 +265,12 @@ class SijilatApp:
             return
 
         self.stop_event.clear()
+        browsers.selected = self.browser_name.get()
+        os.makedirs(CACHE_DIR, exist_ok=True)
+        with open(BROWSER_FILE, "w", encoding="utf-8") as f:
+            f.write(browsers.selected)
+        for button in self.browser_buttons:
+            button.configure(state="disabled")
         self.run_btn.configure(state="disabled")
         self.term_btn.configure(state="normal")
         doc_type = self.doc_type.get()
@@ -248,9 +287,7 @@ class SijilatApp:
             letter.financial_year = chosen_year
 
         self.check_cancelled()
-        self.ensure_chrome_ready()
-        self.check_cancelled()
-        browser_auto.run_sijilat_postpone(letter, pdf)
+        self.run_in_browser(lambda: browser_auto.run_sijilat_postpone(letter, pdf))
 
     def run_pipeline(self, pdf: str, doc_type: str = DOC_ANNUAL_REPORT):
         try:
@@ -268,30 +305,14 @@ class SijilatApp:
                 submission_data.financial_year = chosen_year
 
             self.check_cancelled()
-            self.ensure_chrome_ready()
-            self.check_cancelled()
-
             sig = inspect.signature(browser_auto.run_sijilat_draft)
             if len(sig.parameters) >= 2:
-                browser_auto.run_sijilat_draft(submission_data, pdf)
+                self.run_in_browser(lambda: browser_auto.run_sijilat_draft(submission_data, pdf))
             else:
-                browser_auto.run_sijilat_draft(submission_data)
+                self.run_in_browser(lambda: browser_auto.run_sijilat_draft(submission_data))
 
-        except Exception as e:
-            if self.stop_event.is_set():
-                print("[TERMINATED] Execution stopped by user.\n")
-            else:
-                err_msg = str(e)
-                print(f"\n[ERROR] {err_msg}\n")
-                self.root.after(0, lambda msg=err_msg: messagebox.showerror("Automation Error", msg))
         except AutomationTerminated:
-            print("[TERMINATED] Execution stopped by user. Your Chrome window was left open.\n")
-        except Exception as e:
-            if self.stop_event.is_set():
-                print("[TERMINATED] Execution stopped by user.\n")
-            else:
-                print(f"\n[ERROR] {e}\n")
-                self.root.after(0, lambda: messagebox.showerror("Automation Error", str(e)))
+            print(f"[TERMINATED] Execution stopped by user. Your {browsers.selected} window was left open.\n")
         except Exception as e:
             if self.stop_event.is_set():
                 print("[TERMINATED] Execution stopped by user.\n")
@@ -303,6 +324,8 @@ class SijilatApp:
             self.root.after(0, self._reset_buttons)
 
     def _reset_buttons(self):
+        for button in self.browser_buttons:
+            button.configure(state="normal")
         self.run_btn.configure(state="normal")
         self.login_btn.configure(state="disabled")
         self.term_btn.configure(state="disabled")

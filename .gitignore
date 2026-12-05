@@ -11,5 +11,5 @@ data/
 .cache/
 build/
 Marketing/ 
-dist/*.zip
+dist/
 Research/
