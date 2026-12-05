@@ -9,6 +9,7 @@ from sem_map import extract_sijilat_data, CACHE_DIR
 from postpone_letter import extract_postpone_letter, looks_like_postpone_letter
 import browser_auto
 import browsers
+import confirm
 
 LAST_DIR_FILE = os.path.join(CACHE_DIR, "last_dir.txt")
 BROWSER_FILE = os.path.join(CACHE_DIR, "browser.txt")
@@ -152,6 +153,7 @@ class SijilatApp:
         sys.stderr = TextRedirector(self.log_box)
 
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+        confirm.handler = self.ask_user
 
     def load_browser_choice(self) -> str:
         try:
@@ -197,6 +199,23 @@ class SijilatApp:
     def confirm_login(self):
         self.login_btn.configure(state="disabled")
         self.login_confirmed.set()
+
+    def ask_user(self, title: str, message: str) -> bool:
+        """Yes/No dialog requested by the worker thread; the dialog itself runs on the GUI thread."""
+        answered = threading.Event()
+        reply = {"ok": False}
+
+        def show():
+            try:
+                reply["ok"] = messagebox.askyesno(title, f"{message}\n\nContinue?", default="no", icon="warning")
+            finally:
+                answered.set()
+
+        self.root.after(0, show)
+        while not answered.wait(0.2):
+            self.check_cancelled()
+        self.check_cancelled()
+        return reply["ok"]
 
     def _raise_in_worker(self):
         """Injects AutomationTerminated into the active worker thread on 64-bit Windows."""

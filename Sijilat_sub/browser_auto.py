@@ -1,9 +1,10 @@
 import re
 import difflib
 from playwright.sync_api import Page, Browser
-from sem_map import extract_sijilat_data, SijilatSubmission, get_ready_upload_pdf
+from sem_map import extract_sijilat_data, SijilatSubmission, get_ready_upload_pdf, validate_submission
 from postpone_letter import PostponeLetter
 import browsers
+import confirm
 
 def click_btn(page: Page, label: str):
     pattern = re.compile(re.escape(label), re.IGNORECASE)
@@ -13,6 +14,50 @@ def click_btn(page: Page, label: str):
     btn.scroll_into_view_if_needed()
     page.wait_for_timeout(250)
     btn.click()
+
+_NAME_NOISE = {"w", "l", "wll", "bsc", "co", "company", "spc", "the", "closed", "c"}
+
+
+def _name_words(name: str) -> list[str]:
+    words = re.findall(r"[a-z0-9]+", name.lower().replace(".", ""))
+    return [w for w in words if w not in _NAME_NOISE]
+
+
+def company_name_matches(expected: str, page_text: str) -> bool:
+    """True if every distinctive word of the company name from the PDF appears in the Sijilat text."""
+    wanted = _name_words(expected)
+    shown = set(_name_words(page_text))
+    return bool(wanted) and all(w in shown for w in wanted)
+
+
+def cr_pattern(cr_number: str) -> re.Pattern:
+    """The CR as a whole number, so '12345' never matches '123456'."""
+    return re.compile(rf"(?<!\d){re.escape(cr_number)}(?!\d)")
+
+
+def check_company(shown_text: str, company_name: str, cr_number: str):
+    shown = " ".join(shown_text.split())
+    if company_name_matches(company_name, shown):
+        print(f"[OK] Company name on Sijilat matches the PDF: {company_name}")
+        return
+    confirm.require(
+        "Check the company",
+        f"The PDF says '{company_name}' (CR {cr_number}), but the Sijilat row reads:\n{shown}",
+    )
+
+
+def check_resumed_draft(page: Page, company_name: str, cr_number: str):
+    """When resuming part-way through a wizard, make sure the open draft belongs to this PDF's company."""
+    text = page.locator("body").inner_text()
+    if cr_pattern(cr_number).search(text) and company_name_matches(company_name, text):
+        print(f"[OK] The open Sijilat draft shows CR {cr_number} and {company_name}.")
+        return
+    confirm.require(
+        "Check the open draft",
+        f"An application is already open, and its page does not show both CR {cr_number} and "
+        f"'{company_name}'. Is this draft for that company and this PDF's year?",
+    )
+
 
 def find_visible_cr_input(page: Page):
     """Finds the active, visible CR text box on Step 2a without matching hidden Step 1 inputs."""
@@ -118,6 +163,74 @@ def parse_sijilat_sections(page: Page) -> dict[str, dict[str, tuple[any, float]]
             current_bucket[first_cell] = (editable.first, prior_val)
     return sections
 
+def read_box(input_box) -> float:
+    """Strict read of a filled box: unreadable content is an error, not zero."""
+    raw = input_box.input_value().strip().replace(",", "")
+    if raw in ("", "-"):
+        return 0.0
+    if raw.startswith("(") and raw.endswith(")"):
+        return -float(raw[1:-1])
+    return float(raw)
+
+
+def verify_boxes(entries: list[tuple[str, any, float]]):
+    """Re-reads every box after filling; entries are (description, input, intended value)."""
+    wrong = []
+    for name, inp, intended in entries:
+        try:
+            actual = read_box(inp)
+        except ValueError:
+            wrong.append(f"{name}: unreadable '{inp.input_value()}', intended {intended:,.2f}")
+            continue
+        if abs(actual - intended) > 0.005:
+            wrong.append(f"{name}: shows {actual:,.2f}, intended {intended:,.2f}")
+    if wrong:
+        raise RuntimeError("Sijilat boxes do not hold the intended figures:\n" + "\n".join(wrong))
+    print(f"[OK] Re-read {len(entries)} boxes; all match the intended figures.")
+
+
+def match_row_label(wanted: str, labels: list[str]) -> str | None:
+    """Exact (case-insensitive) match, or a close one that a person has approved."""
+    for label in labels:
+        if label.lower() == wanted.lower():
+            return label
+    close = difflib.get_close_matches(wanted, labels, n=1, cutoff=0.75)
+    if not close:
+        return None
+    confirm.require("Check a guessed row", f"Sijilat has no row '{wanted}'. Use '{close[0]}' instead?")
+    return close[0]
+
+
+_NET_RESULT_RE = re.compile(
+    r"^(total )?net (profit|loss|income)\b|^(total )?(profit|loss)\b.*\b(year|period)\b", re.IGNORECASE
+)
+
+
+def check_site_net_result(page: Page, expected: float):
+    """Compares Sijilat's own net profit/(loss) total, if the page shows one, with the PDF."""
+    rows = page.locator("table tr")
+    for i in range(rows.count()):
+        row = rows.nth(i)
+        cells = row.locator("td, th")
+        if cells.count() < 2 or row.locator("input:not([disabled]):not([readonly])").count() > 0:
+            continue
+        label = " ".join(cells.first.inner_text().split())
+        if not _NET_RESULT_RE.search(label):
+            continue
+        box = cells.nth(1).locator("input")
+        raw = box.first.input_value() if box.count() > 0 else cells.nth(1).inner_text()
+        if re.search(r"\d", raw) and abs(parse_numeric_str(raw) - expected) <= 0.05:
+            print(f"[OK] Sijilat '{label}' = {raw.strip()} matches the PDF.")
+        else:
+            confirm.require("Net result differs", f"Sijilat shows '{label}' = '{raw}', but the PDF says {expected:,.2f}.")
+        return
+    confirm.require(
+        "Check the net result",
+        f"No net profit/loss total was recognised on this Sijilat page. The PDF says {expected:,.2f}. "
+        "Check the figures on screen.",
+    )
+
+
 def get_table_total(page: Page, row_label: str) -> float:
     pattern = re.compile(rf"^\s*{re.escape(row_label)}\s*$", re.IGNORECASE)
     cell = page.locator("td", has_text=pattern).first.locator("xpath=following-sibling::td[1]")
@@ -141,16 +254,7 @@ def fill_balance_sheet(page: Page, items: list):
         if not bucket:
             raise RuntimeError(f"Section '{item.section}' not found. Parsed: {list(sections.keys())}")
 
-        matched_label = None
-        for live_label in bucket:
-            if live_label.lower() == item.sijilat_label.lower():
-                matched_label = live_label
-                break
-
-        if matched_label is None:
-            close = difflib.get_close_matches(item.sijilat_label, list(bucket.keys()), n=1, cutoff=0.75)
-            if close:
-                matched_label = close[0]
+        matched_label = match_row_label(item.sijilat_label, list(bucket.keys()))
 
         if matched_label is None:
             raise RuntimeError(f"Could not locate '{item.sijilat_label}' inside '{item.section}'.")
@@ -164,7 +268,11 @@ def fill_balance_sheet(page: Page, items: list):
                         if lbl in bucket and bucket[lbl][1] != 0.0
                     ]
                     if len(prior_matches) == 1 and prior_matches[0] != matched_label:
-                        print(f"[ALIGN 2024] Redirecting '{matched_label}' -> '{prior_matches[0]}' to match 2024 comparative row")
+                        confirm.require(
+                            "Move a figure to last year's row",
+                            f"[{item.section}] {item.amount:,.2f}: use '{prior_matches[0]}' (it has the prior-year "
+                            f"balance) instead of '{matched_label}'?",
+                        )
                         matched_label = prior_matches[0]
                     break
 
@@ -183,6 +291,12 @@ def fill_balance_sheet(page: Page, items: list):
             elif existing != 0.0:
                 enter_numeric_value(inp, 0)
                 print(f"Cleared stale [{sec_name}] {lbl} -> 0")
+
+    verify_boxes([
+        (f"[{sec_name}] {lbl}", inp, target_amounts[sec_name].get(lbl, 0.0))
+        for sec_name, rows_map in sections.items()
+        for lbl, (inp, _) in rows_map.items()
+    ])
 
     # Print full side-by-side 2025 vs 2024 comparison across every section
     print("\n=== SIJILAT BALANCE SHEET RECONCILIATION (2025 vs 2024) ===")
@@ -219,27 +333,17 @@ def fill_income_statement(page: Page, items: list):
             editable_rows.append((label, editable.first, prior_val))
 
     row_targets: dict[int, float] = {}
+    row_sections: dict[int, str] = {}
+    all_labels = [lbl for lbl, _, _ in editable_rows]
     for item in items:
-        matches = [
-            (idx, lbl, inp, p24)
-            for idx, (lbl, inp, p24) in enumerate(editable_rows)
-            if lbl.lower() == item.sijilat_label.lower()
-        ]
-
-        if not matches:
-            all_labels = [lbl for lbl, _, _ in editable_rows]
-            close = difflib.get_close_matches(item.sijilat_label, all_labels, n=1, cutoff=0.75)
-            if close:
-                matches = [
-                    (idx, lbl, inp, p24)
-                    for idx, (lbl, inp, p24) in enumerate(editable_rows)
-                    if lbl == close[0]
-                ]
-
-        if not matches:
+        matched = match_row_label(item.sijilat_label, all_labels)
+        if matched is None:
             raise RuntimeError(f"Could not locate P&L row '{item.sijilat_label}'.")
 
-        chosen_idx, matched_label, _, _ = matches[-1] if (len(matches) > 1 and "Expenses" in item.section) else matches[0]
+        indices = [idx for idx, lbl in enumerate(all_labels) if lbl == matched]
+        chosen_idx = indices[-1] if "Expenses" in item.section else indices[0]
+        if row_sections.setdefault(chosen_idx, item.section) != item.section:
+            raise RuntimeError(f"Income and expense figures both map to the single Sijilat row '{matched}'.")
         row_targets[chosen_idx] = round(row_targets.get(chosen_idx, 0.0) + item.amount, 2)
 
     for idx, (lbl, inp, _) in enumerate(editable_rows):
@@ -251,6 +355,8 @@ def fill_income_statement(page: Page, items: list):
         elif existing != 0.0:
             enter_numeric_value(inp, 0)
             print(f"Cleared stale [P&L] {lbl} -> 0")
+
+    verify_boxes([(f"[P&L] {lbl}", inp, row_targets.get(idx, 0.0)) for idx, (lbl, inp, _) in enumerate(editable_rows)])
 
     print("\n=== SIJILAT INCOME STATEMENT RECONCILIATION (2025 vs 2024) ===")
     for idx, (lbl, _, v24) in enumerate(editable_rows):
@@ -264,19 +370,21 @@ def select_option_fuzzy(select_loc, target: str):
     options = select_loc.locator("option").evaluate_all(
         "els => els.map(o => ({val: o.value, text: o.innerText.trim()}))"
     )
-    target_low = target.lower()
+    def norm(text: str) -> str:
+        return " ".join(text.replace("*", " ").lower().split())
 
-    for opt in options:
-        if opt["text"].lower() == target_low:
-            select_loc.select_option(value=opt["val"])
-            return
+    wanted = norm(target)
+    matches = [o for o in options if norm(o["text"]) == wanted]
+    if not matches:
+        # Whole words only: 'Qualified' must never pick 'Unqualified'
+        word_re = re.compile(rf"(?<!\w){re.escape(wanted)}(?!\w)")
+        matches = [o for o in options if word_re.search(norm(o["text"]))]
+    if len(matches) == 1:
+        select_loc.select_option(value=matches[0]["val"])
+        return
 
-    for opt in options:
-        if target_low in opt["text"].lower():
-            select_loc.select_option(value=opt["val"])
-            return
-
-    raise RuntimeError(f"Could not match '{target}' in dropdown options: {[o['text'] for o in options]}")
+    problem = "Several options match" if matches else "Could not match"
+    raise RuntimeError(f"{problem} '{target}' in dropdown options: {[o['text'] for o in options]}")
 
 
 def upload_annual_report_pdf(page: Page, pdf_path: str, doc_type: str = "Annual Report"):
@@ -385,6 +493,8 @@ def run_sijilat_draft(data: SijilatSubmission, pdf_path: str | None = None):
     for item in data.income_statement_items:
         print(f"  [P&L] {item.section} -> {item.sijilat_label}: {item.amount}")
 
+    validate_submission(data)
+
     with browsers.connect() as browser:
         page = get_sijilat_page(browser)
 
@@ -435,6 +545,9 @@ def run_sijilat_draft(data: SijilatSubmission, pdf_path: str | None = None):
                     break
             on_cr_page = True
 
+        if any([on_details_page, on_bs_page, on_pnl_page, on_upload_page]) and not on_cr_page:
+            check_resumed_draft(page, data.company_name, data.cr_number)
+
         # Step 2a: Search & Select CR
         if on_cr_page:
             print("\n--- Selecting Commercial Registration ---")
@@ -442,8 +555,9 @@ def run_sijilat_draft(data: SijilatSubmission, pdf_path: str | None = None):
             cr_input.fill(data.cr_number)
             click_btn(page, "SEARCH")
 
-            cr_row = page.locator("table tr", has_text=data.cr_number).first
+            cr_row = page.locator("table tr", has_text=cr_pattern(data.cr_number)).first
             cr_row.wait_for(state="visible", timeout=15000)
+            check_company(cr_row.inner_text(), data.company_name, data.cr_number)
             cr_row.locator("td").first.click()
             click_btn(page, "SELECT COMMERCIAL REGISTRATION")
 
@@ -489,6 +603,7 @@ def run_sijilat_draft(data: SijilatSubmission, pdf_path: str | None = None):
         if on_pnl_page:
             print("\n--- Filling Income Statement ---")
             fill_income_statement(page, data.income_statement_items)
+            check_site_net_result(page, data.reported_net_profit)
             click_btn(page, "SAVE AND CONTINUE")
 
         # Step 3: Attach, upload, and advance to Review Application
@@ -895,7 +1010,7 @@ def run_sijilat_postpone(data: PostponeLetter, pdf_path: str):
         cr_input.fill(data.cr_number)
         click_btn(page, "SEARCH")
 
-        any_cr_row = page.locator("table tr", has_text=data.cr_number).first
+        any_cr_row = page.locator("table tr", has_text=cr_pattern(data.cr_number)).first
         try:
             any_cr_row.wait_for(state="visible", timeout=15000)
         except Exception:
@@ -906,6 +1021,7 @@ def run_sijilat_postpone(data: PostponeLetter, pdf_path: str):
         exact_row = page.locator("table tr", has_text=data.cr_full).first
         cr_row = exact_row if exact_row.count() > 0 and exact_row.is_visible() else any_cr_row
         print(f"Selecting row: {' | '.join(cr_row.inner_text().split())}")
+        check_company(cr_row.inner_text(), data.company_name, data.cr_full)
 
         cr_row.locator("td").first.click()
         page.wait_for_timeout(500)

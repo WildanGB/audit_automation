@@ -3,28 +3,27 @@
 Goal: a complete filing pipeline (intake, extraction, reconciliation, statutory checks,
 review, browser filing, record keeping).
 
-Work top to bottom. P0 can put wrong data in front of the Ministry today.
+Work top to bottom. Builds made before the P0 fixes can put wrong data in front of the Ministry.
 
 ## P0: Fix before building anything new
 
-- [ ] **Wrong client's PDF can be uploaded.** The compressed copy is cached by file name only
-      (`get_ready_upload_pdf`, `sem_map.py`). Two files named `Issued Audit Report and FS.pdf`
-      share one copy. Key it by file content hash. Then delete the existing `.cache/compressed_*`
-      files, both next to the scripts and next to the packaged .exe.
-      *Reproduced with synthetic PDFs.*
-- [ ] **A scanned opinion page can be filed as "Unqualified".** `detect_explicit_opinion` can read
-      only a text contents page, find no qualification wording, and override Gemini.
-      Require a real opinion heading in the text, otherwise return "unknown".
-      *Reproduced with a synthetic PDF.*
-- [ ] **Extraction results are never cached.** `extract_sijilat_data` reads the cache but never
-      writes it, so each new extraction calls Gemini again. Write it after validation, keyed by content hash.
-- [ ] **Income statement is not validated at all.** Extract the printed net profit/loss and require
-      the line items to add up to it.
-- [ ] Check that Equity + Liabilities also matches the printed total (only the assets side is checked).
-- [ ] Verify after filling: re-read every box and compare with the intended value; check P&L net
-      result on Sijilat; check the company name on the selected CR row against the PDF.
-- [ ] Never guess a row: log and confirm every fuzzy label match (extraction cutoff is 0.6).
-- [ ] Commit the current work (`browsers.py` is untracked).
+- [x] Compressed upload copies are keyed by file content; old name-keyed copies deleted
+- [x] Opinion is read from the report's own opinion heading, or reported as unknown for approval.
+      This also fixed clean reports being read as "Qualified" ("unqualified opinion" matched).
+- [x] Extraction results are cached after validation and approval
+- [x] Income statement must add up to the printed net profit/loss
+- [x] Equity + Liabilities must match the printed total
+- [x] Boxes are re-read after filling; company name, resumed drafts and net result are checked
+- [x] Guessed rows need approval
+- [x] Current work committed (before these fixes)
+
+### Still open from P0
+
+- [ ] Run one real annual report and one postpone letter against live Sijilat (tested on mock pages only)
+- [ ] Confirm how Sijilat labels its net profit/loss total, so that check stops asking when it should pass
+- [ ] Upload step: if a document of the same type is already attached, the new file may not be uploaded
+- [ ] Review filings made with earlier versions: opinion type and uploaded PDF
+- [ ] Rebuild the .exe so it includes these fixes
 
 ## P1: Foundations
 
