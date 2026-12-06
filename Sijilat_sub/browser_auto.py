@@ -1,10 +1,38 @@
+import os
 import re
+import sys
 import difflib
-from playwright.sync_api import Page, Browser
-from sem_map import extract_sijilat_data, SijilatSubmission, get_ready_upload_pdf, validate_submission
+from playwright.sync_api import Page, Browser, Error as PlaywrightError
+from sem_map import extract_sijilat_data, SijilatSubmission, get_ready_upload_pdf
 from postpone_letter import PostponeLetter
 import browsers
-import confirm
+import messages
+import review
+import runlog
+from messages import UserMessage
+
+
+def goto(page: Page, url: str):
+    """
+    Opens a Sijilat page. Sijilat often redirects or reloads while a page is opening (for example right after
+    an eKey sign-in), which makes the browser report the load as aborted. That is not an error: wait for
+    whatever page it settled on and try again, and only give up after three attempts.
+    """
+    for attempt in range(3):
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=45000)
+            return
+        except PlaywrightError as e:
+            if attempt == 2:
+                raise
+            print(f"[RETRY] Sijilat interrupted the page load ({str(e).splitlines()[0][:120]}); trying again...")
+            try:
+                page.wait_for_load_state("domcontentloaded", timeout=15000)
+            except PlaywrightError:
+                pass
+            if url.split("?")[0].lower() in page.url.lower():
+                return
+            page.wait_for_timeout(1500)
 
 def click_btn(page: Page, label: str):
     pattern = re.compile(re.escape(label), re.IGNORECASE)
@@ -36,27 +64,43 @@ def cr_pattern(cr_number: str) -> re.Pattern:
 
 
 def check_company(shown_text: str, company_name: str, cr_number: str):
+    """The CR number already matched exactly; a different name is usually a spelling difference, so it is listed."""
     shown = " ".join(shown_text.split())
     if company_name_matches(company_name, shown):
         print(f"[OK] Company name on Sijilat matches the PDF: {company_name}")
         return
-    confirm.require(
-        "Check the company",
-        f"The PDF says '{company_name}' (CR {cr_number}), but the Sijilat row reads:\n{shown}",
-    )
+    review.add(review.COMPANY,
+               f"The report is for '{company_name}' (CR {cr_number}), and Sijilat's row for that CR reads "
+               f"'{shown}'. Make sure this is the same company.")
 
 
-def check_resumed_draft(page: Page, company_name: str, cr_number: str):
-    """When resuming part-way through a wizard, make sure the open draft belongs to this PDF's company."""
+def cr_context(page_text: str, cr_number: str) -> str:
+    """
+    The line showing the CR, to quote a name difference on the checklist. When that line holds only the CR
+    (e.g. 'CR No: 12345-1'), the name is usually on the next line, so that is added.
+    """
+    lines = [" ".join(line.split()) for line in page_text.splitlines()]
+    lines = [line for line in lines if line]
+    for i, line in enumerate(lines):
+        if cr_pattern(cr_number).search(line):
+            words = re.findall(r"[a-z]{2,}", cr_pattern(cr_number).sub("", line).lower())
+            if not [w for w in words if w not in ("cr", "no", "number", "commercial", "registration")]:
+                line = " ".join(lines[i:i + 2])
+            return line[:200]
+    return ""
+
+
+def draft_matches(page: Page, company_name: str, cr_number: str) -> bool:
+    """
+    An application already open part-way is continued only if it shows this report's CR exactly. A different
+    spelling of the name does not start a second application: it goes on the checklist, as on the CR step.
+    """
     text = page.locator("body").inner_text()
-    if cr_pattern(cr_number).search(text) and company_name_matches(company_name, text):
-        print(f"[OK] The open Sijilat draft shows CR {cr_number} and {company_name}.")
-        return
-    confirm.require(
-        "Check the open draft",
-        f"An application is already open, and its page does not show both CR {cr_number} and "
-        f"'{company_name}'. Is this draft for that company and this PDF's year?",
-    )
+    if not cr_pattern(cr_number).search(text):
+        return False
+    if not company_name_matches(company_name, text):
+        check_company(cr_context(text, cr_number), company_name, cr_number)
+    return True
 
 
 def find_visible_cr_input(page: Page):
@@ -75,7 +119,9 @@ def find_visible_cr_input(page: Page):
     inputs_info = page.locator("input:visible").evaluate_all(
         "els => els.map(e => ({id: e.id, name: e.name, type: e.type, placeholder: e.placeholder}))"
     )
-    raise RuntimeError(f"Could not find visible CR input on URL={page.url}. Visible inputs: {inputs_info}")
+    print(f"[DETAIL] No CR search box found on {page.url}. Visible inputs: {inputs_info}")
+    raise UserMessage("The app could not find the Commercial Registration search box on Sijilat.\n\n"
+                      "Look at the Sijilat window: if a message is showing, close it. " + messages.RETRY)
 
 
 def enter_numeric_value(input_box, amount: float) -> str:
@@ -173,31 +219,62 @@ def read_box(input_box) -> float:
     return float(raw)
 
 
-def verify_boxes(entries: list[tuple[str, any, float]]):
-    """Re-reads every box after filling; entries are (description, input, intended value)."""
-    wrong = []
+def verify_boxes(entries: list[tuple[str, any, float]], page_name: str):
+    """Re-reads every box after filling; any box that does not show the intended figure goes on the checklist."""
+    wrong = 0
     for name, inp, intended in entries:
         try:
             actual = read_box(inp)
+            shown = review.money(actual)
         except ValueError:
-            wrong.append(f"{name}: unreadable '{inp.input_value()}', intended {intended:,.2f}")
+            actual, shown = None, f"'{inp.input_value()}'"
+        if actual is None or abs(actual - intended) > 0.005:
+            wrong += 1
+            review.add(page_name, f"Row '{name}' shows {shown} on Sijilat, but the app entered "
+                                  f"{review.money(intended)}. Correct the box.")
+    if not wrong:
+        print(f"[OK] Re-read {len(entries)} boxes; all match the intended figures.")
+
+
+def write_boxes(boxes: list[tuple[str, any, float]], page_name: str, keep_typed: bool) -> list:
+    """
+    Puts the app's figure in each box and returns the boxes to re-read. With keep_typed (an application that was
+    already open), a box holding some other non-zero figure may have been corrected by hand: it is left alone
+    and listed on the checklist, so pressing 1 again never undoes a person's correction.
+    """
+    to_verify = []
+    for name, inp, desired in boxes:
+        existing = parse_numeric_str(inp.input_value())
+        if abs(existing - desired) <= 0.005:
+            to_verify.append((name, inp, desired))
             continue
-        if abs(actual - intended) > 0.005:
-            wrong.append(f"{name}: shows {actual:,.2f}, intended {intended:,.2f}")
-    if wrong:
-        raise RuntimeError("Sijilat boxes do not hold the intended figures:\n" + "\n".join(wrong))
-    print(f"[OK] Re-read {len(entries)} boxes; all match the intended figures.")
+        if keep_typed and existing != 0.0:
+            print(f"[KEPT] {name}: left {existing} as it was (the app's figure is {desired})")
+            if desired != 0.0:
+                review.add(page_name, f"'{name}' shows {review.money(existing)} on Sijilat, but the report gives "
+                                      f"{review.money(desired)}. The app left the box as it was, in case it was "
+                                      "corrected by hand. Check which is right.")
+            else:
+                review.add(page_name, f"'{name}' shows {review.money(existing)} on Sijilat, but the app has no "
+                                      "figure from the report for that row. The app left the box as it was, in case "
+                                      "it was entered by hand. Check it is right.")
+            continue
+        shown = enter_numeric_value(inp, desired)
+        print(f"{'Filled' if desired else 'Cleared stale'} {name} -> box shows '{shown}'")
+        to_verify.append((name, inp, desired))
+    return to_verify
 
 
-def match_row_label(wanted: str, labels: list[str]) -> str | None:
-    """Exact (case-insensitive) match, or a close one that a person has approved."""
+def match_row_label(wanted: str, labels: list[str], page_name: str) -> str | None:
+    """Exact (case-insensitive) match, or the closest row, which is then put on the checklist."""
     for label in labels:
         if label.lower() == wanted.lower():
             return label
     close = difflib.get_close_matches(wanted, labels, n=1, cutoff=0.75)
     if not close:
         return None
-    confirm.require("Check a guessed row", f"Sijilat has no row '{wanted}'. Use '{close[0]}' instead?")
+    review.add(page_name, f"Sijilat has no row '{wanted}', so the figure was entered in '{close[0]}'. "
+                          "Check it belongs there.")
     return close[0]
 
 
@@ -222,13 +299,10 @@ def check_site_net_result(page: Page, expected: float):
         if re.search(r"\d", raw) and abs(parse_numeric_str(raw) - expected) <= 0.05:
             print(f"[OK] Sijilat '{label}' = {raw.strip()} matches the PDF.")
         else:
-            confirm.require("Net result differs", f"Sijilat shows '{label}' = '{raw}', but the PDF says {expected:,.2f}.")
+            review.add(review.INCOME, f"Sijilat's '{label}' shows {raw.strip() or 'nothing'}, but the report's "
+                                      f"profit for the year is {review.money(expected)}.")
         return
-    confirm.require(
-        "Check the net result",
-        f"No net profit/loss total was recognised on this Sijilat page. The PDF says {expected:,.2f}. "
-        "Check the figures on screen.",
-    )
+    print(f"[INFO] No profit total recognised on this Sijilat page; the report says {review.money(expected)}.")
 
 
 def get_table_total(page: Page, row_label: str) -> float:
@@ -240,7 +314,8 @@ def get_table_total(page: Page, row_label: str) -> float:
     return float(val_text)
 
 
-def fill_balance_sheet(page: Page, items: list):
+def fill_balance_sheet(page: Page, items: list, keep_typed: bool = False):
+    """Fills the balance sheet. keep_typed: the application was already open, so keep figures a person may have typed."""
     page.locator("tr", has_text="Statement of Financial Position Logic").wait_for(state="visible", timeout=15000)
     sections = parse_sijilat_sections(page)
     nonzero_2024 = sum(1 for sec in sections.values() for _, p24 in sec.values() if p24 != 0.0)
@@ -251,13 +326,13 @@ def fill_balance_sheet(page: Page, items: list):
 
     for item in items:
         bucket = sections.get(item.section, {})
-        if not bucket:
-            raise RuntimeError(f"Section '{item.section}' not found. Parsed: {list(sections.keys())}")
-
-        matched_label = match_row_label(item.sijilat_label, list(bucket.keys()))
-
+        matched_label = match_row_label(item.sijilat_label, list(bucket.keys()), review.BALANCE_SHEET) if bucket else None
         if matched_label is None:
-            raise RuntimeError(f"Could not locate '{item.sijilat_label}' inside '{item.section}'.")
+            print(f"[DETAIL] Row '{item.sijilat_label}' not found in '{item.section}'. Sections: {list(sections.keys())}")
+            review.add(review.BALANCE_SHEET,
+                       f"The app could not find the row '{item.sijilat_label}' under {item.section}. Enter "
+                       f"{review.money(item.amount)} there by hand.")
+            continue
 
         # Snap to the prior-year (2024) Sijilat row if this row has 0 in 2024 and a synonym holds the 2024 balance
         if bucket[matched_label][1] == 0.0:
@@ -268,11 +343,9 @@ def fill_balance_sheet(page: Page, items: list):
                         if lbl in bucket and bucket[lbl][1] != 0.0
                     ]
                     if len(prior_matches) == 1 and prior_matches[0] != matched_label:
-                        confirm.require(
-                            "Move a figure to last year's row",
-                            f"[{item.section}] {item.amount:,.2f}: use '{prior_matches[0]}' (it has the prior-year "
-                            f"balance) instead of '{matched_label}'?",
-                        )
+                        review.add(review.BALANCE_SHEET,
+                                   f"{review.money(item.amount)} was entered in '{prior_matches[0]}' (where last "
+                                   f"year's figure is) instead of '{matched_label}'. Check that is the right row.")
                         matched_label = prior_matches[0]
                     break
 
@@ -280,23 +353,13 @@ def fill_balance_sheet(page: Page, items: list):
             target_amounts[item.section].get(matched_label, 0.0) + item.amount, 2
         )
 
-    # Write 2025 values and reset any stale non-zero boxes from prior runs to 0
-    for sec_name, rows_map in sections.items():
-        for lbl, (inp, _) in rows_map.items():
-            desired = target_amounts[sec_name].get(lbl, 0.0)
-            existing = parse_numeric_str(inp.input_value())
-            if desired != 0.0:
-                actual_box_val = enter_numeric_value(inp, desired)
-                print(f"Filled [{sec_name}] {lbl} -> box shows '{actual_box_val}'")
-            elif existing != 0.0:
-                enter_numeric_value(inp, 0)
-                print(f"Cleared stale [{sec_name}] {lbl} -> 0")
-
-    verify_boxes([
-        (f"[{sec_name}] {lbl}", inp, target_amounts[sec_name].get(lbl, 0.0))
+    # Write 2025 values; stale boxes go to 0 unless a person may have typed them (keep_typed)
+    boxes = [
+        (f"{lbl} ({sec_name})", inp, target_amounts[sec_name].get(lbl, 0.0))
         for sec_name, rows_map in sections.items()
         for lbl, (inp, _) in rows_map.items()
-    ])
+    ]
+    verify_boxes(write_boxes(boxes, review.BALANCE_SHEET, keep_typed), review.BALANCE_SHEET)
 
     # Print full side-by-side 2025 vs 2024 comparison across every section
     print("\n=== SIJILAT BALANCE SHEET RECONCILIATION (2025 vs 2024) ===")
@@ -312,7 +375,8 @@ def fill_balance_sheet(page: Page, items: list):
                 flag = "  <-- CHECK ROW SHIFT" if (v25 == 0.0 or v24 == 0.0) else ""
                 print(f"  {lbl:<48} | 2025: {v25:>10,.2f} | 2024: {v24:>10,.2f}{flag}")
 
-def fill_income_statement(page: Page, items: list):
+def fill_income_statement(page: Page, items: list, keep_typed: bool = False):
+    """Fills the income statement. keep_typed: as for fill_balance_sheet."""
     page.locator("tr", has_text="Adminstrative Expenses").wait_for(state="visible", timeout=15000)
 
     # List of (label, editable_input, prior_2024_value)
@@ -336,27 +400,22 @@ def fill_income_statement(page: Page, items: list):
     row_sections: dict[int, str] = {}
     all_labels = [lbl for lbl, _, _ in editable_rows]
     for item in items:
-        matched = match_row_label(item.sijilat_label, all_labels)
+        matched = match_row_label(item.sijilat_label, all_labels, review.INCOME)
         if matched is None:
-            raise RuntimeError(f"Could not locate P&L row '{item.sijilat_label}'.")
+            review.add(review.INCOME, f"The app could not find the row '{item.sijilat_label}'. Enter "
+                                      f"{review.money(item.amount)} there by hand.")
+            continue
 
         indices = [idx for idx, lbl in enumerate(all_labels) if lbl == matched]
         chosen_idx = indices[-1] if "Expenses" in item.section else indices[0]
         if row_sections.setdefault(chosen_idx, item.section) != item.section:
-            raise RuntimeError(f"Income and expense figures both map to the single Sijilat row '{matched}'.")
+            review.add(review.INCOME, f"An income figure and an expense figure both belong in the row '{matched}'; "
+                                      f"{review.money(item.amount)} was not entered. Enter it by hand.")
+            continue
         row_targets[chosen_idx] = round(row_targets.get(chosen_idx, 0.0) + item.amount, 2)
 
-    for idx, (lbl, inp, _) in enumerate(editable_rows):
-        desired = row_targets.get(idx, 0.0)
-        existing = parse_numeric_str(inp.input_value())
-        if desired != 0.0:
-            actual_box_val = enter_numeric_value(inp, desired)
-            print(f"Filled [P&L] {lbl} -> box shows '{actual_box_val}'")
-        elif existing != 0.0:
-            enter_numeric_value(inp, 0)
-            print(f"Cleared stale [P&L] {lbl} -> 0")
-
-    verify_boxes([(f"[P&L] {lbl}", inp, row_targets.get(idx, 0.0)) for idx, (lbl, inp, _) in enumerate(editable_rows)])
+    boxes = [(lbl, inp, row_targets.get(idx, 0.0)) for idx, (lbl, inp, _) in enumerate(editable_rows)]
+    verify_boxes(write_boxes(boxes, review.INCOME, keep_typed), review.INCOME)
 
     print("\n=== SIJILAT INCOME STATEMENT RECONCILIATION (2025 vs 2024) ===")
     for idx, (lbl, _, v24) in enumerate(editable_rows):
@@ -387,6 +446,25 @@ def select_option_fuzzy(select_loc, target: str):
     raise RuntimeError(f"{problem} '{target}' in dropdown options: {[o['text'] for o in options]}")
 
 
+def _attach_by_hand(doc_type: str, path: str) -> str:
+    return (f"The app could not attach the file on Sijilat's Upload Documents page.\n\n"
+            f"In the Sijilat window: click ATTACH DOCUMENT, choose '{doc_type}', attach this file, then click "
+            f"SAVE AND CONTINUE:\n{path}")
+
+
+def _too_big_to_attach(doc_type: str, path: str) -> str:
+    """Plain steps for a file over Sijilat's 2 MB limit that the app could not make smaller."""
+    done = "The figures and details" if doc_type == "Annual Report" else "The details"
+    return (f"{done} are already filled in on Sijilat. Only the file is missing: the report is larger than "
+            "Sijilat's 2 MB limit, and the app could not make it small enough.\n\n"
+            "1. Make a smaller copy of the file, for example with a PDF tool's 'Reduce file size' or 'Compress' "
+            "option, or ask the auditor for a smaller copy.\n"
+            f"2. In the Sijilat window: click ATTACH DOCUMENT, choose '{doc_type}', attach the smaller copy, click "
+            "UPLOAD, then click SAVE AND CONTINUE.\n"
+            "3. Check the Review and Submit page before clicking SUBMIT.\n\n"
+            f"The file that is too large:\n{path}")
+
+
 def upload_annual_report_pdf(page: Page, pdf_path: str, doc_type: str = "Annual Report"):
     """
     Automates Step 3 (Upload Documents).
@@ -395,8 +473,22 @@ def upload_annual_report_pdf(page: Page, pdf_path: str, doc_type: str = "Annual 
     """
     doc_type_low = doc_type.lower()
     doc_type_pattern = re.compile(re.escape(doc_type), re.IGNORECASE)
-    upload_ready_path = get_ready_upload_pdf(pdf_path)
+    try:
+        upload_ready_path = get_ready_upload_pdf(pdf_path)
+    except RuntimeError as e:  # the report cannot be made small enough; everything before the upload is filled in
+        print(f"[DETAIL] {e}")
+        raise UserMessage(_too_big_to_attach(doc_type, pdf_path))
     print(f"\n--- Uploading Stored File: {upload_ready_path} ---")
+
+    # Resumed on this page with the document already attached (an earlier run, or by hand): do not attach it twice
+    already = page.locator("table tr", has_text=doc_type_pattern).locator("visible=true")
+    if already.count() > 0 and not page.locator(".modal-content:visible, [role='dialog']:visible").count():
+        print(f"[UPLOAD] A '{doc_type}' document is already attached; not attaching it again.")
+        review.add(review.UPLOAD, f"A '{doc_type}' document was already attached, so the app did not attach "
+                                  "it again. Open it on the review page and check it is this report.")
+        click_btn(page, "SAVE AND CONTINUE")
+        page.get_by_text("Review Application", exact=False).wait_for(state="visible", timeout=15000)
+        return
 
     # 1. Open the Attach Document modal
     attach_btn = page.locator("button, input[type='button'], a").filter(
@@ -424,7 +516,7 @@ def upload_annual_report_pdf(page: Page, pdf_path: str, doc_type: str = "Annual 
         page.wait_for_timeout(300)
 
     if doc_select is None:
-        raise RuntimeError(f"Upload modal opened, but Document Type dropdown with '{doc_type}' was not found.")
+        raise UserMessage(_attach_by_hand(doc_type, upload_ready_path))
 
     # Match modal-content or role=dialog (NOT modal-body) so header, body, and footer are all included
     modal = doc_select.locator("xpath=ancestor::*[contains(@class,'modal-content') or @role='dialog'][1]")
@@ -441,6 +533,10 @@ def upload_annual_report_pdf(page: Page, pdf_path: str, doc_type: str = "Annual 
     if file_input.count() == 0:
         file_input = page.locator("input[type='file']").last
 
+    run = runlog.current()
+    if run:
+        run.event("upload", file=os.path.basename(upload_ready_path), sha256=runlog.file_sha256(upload_ready_path),
+                  name=doc_type)
     if file_input.count() > 0:
         file_input.set_input_files(upload_ready_path)
     else:
@@ -468,7 +564,8 @@ def upload_annual_report_pdf(page: Page, pdf_path: str, doc_type: str = "Annual 
             btn_texts = container.locator("button:visible, a:visible, input[type='button']:visible, input[type='submit']:visible").evaluate_all(
                 "els => els.map(e => (e.innerText || e.value || '').trim()).filter(Boolean)"
             )
-            raise RuntimeError(f"Could not find modal confirm button. Visible buttons: {btn_texts}")
+            print(f"[DETAIL] No confirm button in the upload box. Visible buttons: {btn_texts}")
+            raise UserMessage(_attach_by_hand(doc_type, upload_ready_path))
 
         btn_label = (confirm_btn.inner_text() or confirm_btn.get_attribute("value") or "").strip()
         print(f"[UPLOAD 4/4] Clicking '{btn_label}' (enabled={confirm_btn.is_enabled()})...")
@@ -480,23 +577,181 @@ def upload_annual_report_pdf(page: Page, pdf_path: str, doc_type: str = "Annual 
     click_btn(page, "SAVE AND CONTINUE")
     page.get_by_text("Review Application", exact=False).wait_for(state="visible", timeout=15000)
 
+def _select_detail(select_loc, value: str, what: str, fuzzy: bool = False):
+    """Sets one Annual Report Details dropdown; if Sijilat has no such option, it goes on the checklist."""
+    try:
+        if fuzzy:
+            select_option_fuzzy(select_loc, value)
+        else:
+            select_loc.select_option(label=value, timeout=5000)
+        return True
+    except (PlaywrightError, RuntimeError) as e:
+        print(f"[DETAIL] Could not set {what} to '{value}': {str(e).splitlines()[0][:200]}")
+        review.add(review.DETAILS, f"{what}: the app could not choose '{value}'. Choose it by hand.")
+        return False
+
+
+def _reached(page: Page, wanted: str, page_name: str) -> bool:
+    """
+    Waits after SAVE AND CONTINUE until Sijilat shows the next page (wanted). A loading moment in between does
+    not count as accepted. A Sijilat popup means the page was refused: its own words are shown to the person.
+    """
+    _wait_until(page, lambda: current_screen(page) == wanted or bool(_popup_message(page)), timeout_ms=20000)
+    if current_screen(page) == wanted:
+        return True
+    popup = _popup_message(page)
+    if popup:
+        raise UserMessage(f"Sijilat did not accept the {page_name}. Sijilat's message:\n\n{popup}\n\n"
+                          "Close the message in the Sijilat window, correct the page, click SAVE AND CONTINUE there, "
+                          "then press 'Start filing' to let the app fill the rest.")
+    return False
+
+
+# Sijilat's progress bar (ul.steps, and .mobile-steps in a narrow window) shows every step's name on every page,
+# so a page is never recognised by a step name, only by controls that page alone has.
+_OUTSIDE_PROGRESS_BAR = (
+    "xpath=self::*[not(ancestor::ul[contains(concat(' ', normalize-space(@class), ' '), ' steps ')])"
+    " and not(ancestor::*[contains(concat(' ', normalize-space(@class), ' '), ' mobile-steps ')])]"
+)
+_EDITABLE_BOX = "input:not([disabled]):not([readonly]):not([type='hidden'])"
+_REVIEW_HEADING_RE = re.compile(r"^\s*Review Application\s*$", re.IGNORECASE)
+_HAS_YEAR_OPTION_JS = "els => els.some(s => [...s.options].some(o => /^\\s*20\\d{2}\\s*$/.test(o.text)))"
+WIZARD_STEPS = ("start", "cr", "details", "bs", "pnl", "upload")
+
+BS_REFUSED = ("Sijilat did not accept the balance sheet, probably because it does not balance.\n\n"
+              "Correct the figures in the Sijilat window (see the list shown), click SAVE AND CONTINUE there, then "
+              "press 'Start filing' to let the app fill the rest.")
+
+
+def _shows(locator) -> bool:
+    """True if the locator has a visible match outside the progress bar."""
+    return locator.locator(_OUTSIDE_PROGRESS_BAR).locator("visible=true").count() > 0
+
+
+def _on_review_page(page: Page) -> bool:
+    """Review and Submit has a 'Review Application' heading (the progress bar's step is 'Review and Submit')."""
+    return _shows(page.locator("h1, h2, h3, h4", has_text=_REVIEW_HEADING_RE))
+
+
+def current_screen(page: Page) -> str:
+    """
+    Which Annual Report wizard page Sijilat shows: review, upload, pnl, bs, details, cr, or start (Step 1,
+    E-Services or anything else). Checked from the last page back, so a page that also shows an earlier
+    page's figures read-only (as Review and Submit does) is never taken for that earlier page.
+    """
+    if _on_review_page(page):
+        return "review"
+    if _on_upload_step(page):
+        return "upload"
+    if _shows(page.locator("tr", has_text="Adminstrative Expenses").locator(_EDITABLE_BOX)):  # Sijilat's spelling
+        return "pnl"
+    if (_shows(page.locator("tr", has_text="Statement of Financial Position Logic"))
+            and _shows(page.locator(f"table tr {_EDITABLE_BOX}"))):
+        return "bs"
+    if page.locator("select:visible").evaluate_all(_HAS_YEAR_OPTION_JS):
+        return "details"
+    if page.locator("#itemService-A:visible").count() == 0 and _shows(
+            page.get_by_text("Select Commercial Registration", exact=False)):
+        return "cr"
+    return "start"
+
+
+def _resume_from(page: Page, data: SijilatSubmission) -> str:
+    """
+    The wizard step to start from. An application already open is continued from the page Sijilat shows when
+    it shows this report's CR. Review and Submit is a finished application, so it, or another CR, starts a new one.
+    """
+    screen = current_screen(page)
+    print(f"[RESUME] Sijilat is showing: {screen}")
+    if screen in ("start", "cr"):
+        return screen
+    if screen == "review":
+        print("[RESUME] That is the Review and Submit page of an application already filled in; starting a new one.")
+        return "start"
+    if not draft_matches(page, data.company_name, data.cr_number):
+        print(f"[RESUME] The open application does not show CR {data.cr_number}; starting a new one.")
+        return "start"
+    print(f"[RESUME] Continuing the open application for CR {data.cr_number}.")
+    return screen
+
+
+def _app_balance_difference(data: SijilatSubmission) -> float:
+    """Total assets minus equity and liabilities in the app's own reading, added up as sem_map.figure_problems does."""
+    assets = sum(x.amount for x in data.balance_sheet_items if "Assets" in x.section)
+    eq_liab = sum(x.amount for x in data.balance_sheet_items
+                  if x.section in ("Equity", "Non-Current Liabilities", "Current Liabilities"))
+    return round(assets - eq_liab, 2)
+
+
+def note_sijilat_totals(data: SijilatSubmission, total_assets: float, total_eq_liab: float):
+    """
+    Lists Sijilat's totals when they do not balance, unless the app's own reading is out by the same amount:
+    that is one problem, already on the checklist from reading the report.
+    """
+    diff = round(total_assets - total_eq_liab, 2)
+    if abs(diff) < 0.005:
+        return
+    own = _app_balance_difference(data)
+    if abs(own) > 0.05 and abs(own - diff) <= 0.05:
+        print(f"[INFO] Sijilat's totals are out by {diff}, as in the app's own reading (already on the checklist).")
+        return
+    review.add(review.BALANCE_SHEET,
+               f"Sijilat's totals do not balance: total assets {review.money(total_assets)}, total "
+               f"equity and liabilities {review.money(total_eq_liab)}.")
+
+
+def _trusted_profit(data: SijilatSubmission, pdf_path: str) -> float:
+    """
+    The profit to compare with Sijilat's own total. checks.trusted_profit prefers the equity statement or cash
+    flow figure, because the AI's reading of the printed profit can be the misread one. Imported here to avoid
+    an import cycle; without it, the printed profit is used.
+    """
+    try:
+        from checks import trusted_profit
+    except ImportError:
+        return data.reported_net_profit
+    try:
+        return float(trusted_profit(data, pdf_path))
+    except Exception as e:  # a figure for the checklist must never stop the filing
+        print(f"[DETAIL] Could not work out the report's profit from its text ({e}); using the printed profit.")
+        return data.reported_net_profit
+
+
+def _wait_for_upload_page(page: Page):
+    """After the income statement's SAVE AND CONTINUE: wait for Upload Documents, or say why Sijilat refused."""
+    _wait_until(page, lambda: _on_upload_step(page) or bool(_popup_message(page)), timeout_ms=20000)
+    if _on_upload_step(page):
+        return
+    then = ("click SAVE AND CONTINUE there, then press 'Start filing' to let the app fill the rest.")
+    popup_text = _popup_message(page)
+    if popup_text:
+        raise UserMessage(f"Sijilat did not accept the income statement. Sijilat's message:\n\n{popup_text}\n\n"
+                          "Close the message in the Sijilat window, correct the income statement (see the list "
+                          "shown), " + then)
+    print(f"[DETAIL] Messages on page: {_visible_validation_messages(page) or 'none'}")
+    raise UserMessage("Sijilat did not accept the income statement.\n\nThe Sijilat window is showing the income "
+                      "statement. Correct any field marked in red (see the list shown), " + then)
+
+
 def run_sijilat_draft(data: SijilatSubmission, pdf_path: str | None = None):
+    """
+    Fills the Annual Report wizard up to Sijilat's review page (never clicks SUBMIT).
+    Doubtful figures are filled in and put on the review checklist; it only stops when Sijilat itself
+    will not move on, and then says what to do in the Sijilat window.
+    """
     if pdf_path is None:
         pdf_path = pick_pdf_file()
 
-    if not data.balance_sheet_items:
-        raise ValueError("No Balance Sheet items in extracted payload; aborting Sijilat fill.")
-
-    print("\n--- Extracted Payload Summary ---")
+    print("\n--- Figures to enter ---")
     for item in data.balance_sheet_items:
         print(f"  [BS]  {item.section} -> {item.sijilat_label}: {item.amount}")
     for item in data.income_statement_items:
         print(f"  [P&L] {item.section} -> {item.sijilat_label}: {item.amount}")
 
-    validate_submission(data)
-
     with browsers.connect() as browser:
+        messages.step("finding the Sijilat window")
         page = get_sijilat_page(browser)
+        raise_if_logged_out(page)
 
         # Dismiss any alert modal if present
         ok_btn = page.locator("button, a").filter(has_text=re.compile(r"^\s*OK\s*$", re.IGNORECASE))
@@ -504,35 +759,23 @@ def run_sijilat_draft(data: SijilatSubmission, pdf_path: str | None = None):
             ok_btn.first.click()
             page.wait_for_timeout(400)
 
-        # Detect which wizard screen is currently open so the script can resume from anywhere
-        on_cr_page = (
-            page.locator("#itemService-A:visible").count() == 0
-            and page.get_by_text("Select Commercial Registration", exact=False).locator("visible=true").count() > 0
-        )
-        on_details_page = page.get_by_text("Annual Report Details", exact=False).locator("visible=true").count() > 0
-        on_bs_page = page.locator("tr", has_text="Statement of Financial Position Logic").count() > 0
-        on_pnl_page = page.locator("tr", has_text="Adminstrative Expenses").count() > 0
-        on_upload_page = page.get_by_text("Upload Documents", exact=False).locator("visible=true").count() > 0
+        first = WIZARD_STEPS.index(_resume_from(page, data))
+        resumed = first > WIZARD_STEPS.index("cr")  # an application opened earlier: keep figures typed by hand
+
+        def due(step: str) -> bool:
+            return WIZARD_STEPS.index(step) >= first
 
         # Step 1: Select Service
-        if not any([on_cr_page, on_details_page, on_bs_page, on_pnl_page, on_upload_page]):
-            if "annual-report/index.aspx" not in page.url:
-                annual_report_card = page.locator("h5.card-title", has_text=re.compile(r"^\s*Annual Report\s*$"))
-                if annual_report_card.count() == 0:
-                    page.goto("https://www.sijilat.bh/my-account/Eservices.aspx")
-                annual_report_card.click()
-                click_btn(page, "LAUNCH SERVICE")
-                page.wait_for_url("**/annual-report/index.aspx**", timeout=15000)
+        if due("start"):
+            messages.step("opening the Annual Report service")
+            if page.locator("#itemService-A:visible").count() == 0:  # never decided by the address: every step shares it
+                _launch_annual_report_service(page)
 
             radio_sub = page.locator("#itemService-A")
-            radio_sub.wait_for(state="visible", timeout=15000)
-
-            save_btn = page.locator("button, input[type='submit'], input[type='button'], a").filter(
-                has_text=re.compile(r"SAVE AND CONTINUE", re.IGNORECASE)
-            ).first
-
+            radio_sub.wait_for(state="visible", timeout=20000)
+            save_btn = _visible_save_continue(page)
             for _ in range(12):
-                if save_btn.is_visible():
+                if save_btn.count() > 0:
                     break
                 radio_sub.click(force=True)
                 page.wait_for_timeout(750)
@@ -543,75 +786,89 @@ def run_sijilat_draft(data: SijilatSubmission, pdf_path: str | None = None):
                 page.wait_for_timeout(1000)
                 if page.locator("#itemService-A:visible").count() == 0:
                     break
-            on_cr_page = True
-
-        if any([on_details_page, on_bs_page, on_pnl_page, on_upload_page]) and not on_cr_page:
-            check_resumed_draft(page, data.company_name, data.cr_number)
 
         # Step 2a: Search & Select CR
-        if on_cr_page:
-            print("\n--- Selecting Commercial Registration ---")
+        if due("cr"):
+            messages.step("selecting the company (CR)")
             cr_input = find_visible_cr_input(page)
             cr_input.fill(data.cr_number)
             click_btn(page, "SEARCH")
 
             cr_row = page.locator("table tr", has_text=cr_pattern(data.cr_number)).first
-            cr_row.wait_for(state="visible", timeout=15000)
+            if not _wait_until(page, lambda: cr_row.count() > 0 and cr_row.is_visible(), timeout_ms=15000):
+                raise UserMessage(
+                    f"Sijilat did not find CR {data.cr_number} (read from the report) among the companies on this "
+                    "eKey account.\n\nCheck the CR number in the report, and that this company is linked to your "
+                    "Sijilat account.")
             check_company(cr_row.inner_text(), data.company_name, data.cr_number)
             cr_row.locator("td").first.click()
             click_btn(page, "SELECT COMMERCIAL REGISTRATION")
 
             page.get_by_text("Selected Commercial Registration", exact=False).wait_for(state="visible", timeout=15000)
             click_btn(page, "SAVE AND CONTINUE")
-            on_details_page = True
 
         # Step 2b: Annual Report Details
-        if on_details_page:
-            print("\n--- Filling Annual Report Details ---")
+        if due("details"):
+            messages.step("filling the Annual Report Details")
             selects = page.locator("select")
             selects.nth(0).wait_for(state="visible", timeout=15000)
 
-            selects.nth(0).select_option(label=data.financial_year)
-            selects.nth(1).select_option(label="TRUST CIRCLE FOR ACCOUNTING AND AUDIT SERVICES")
-            selects.nth(2).select_option(label=data.currency)
-            selects.nth(3).select_option(label="Audited")
-            select_option_fuzzy(selects.nth(4), data.auditor_opinion)
+            year_options = selects.nth(0).locator("option").evaluate_all("els => els.map(o => o.innerText.trim())")
+            if data.financial_year not in year_options:
+                raise UserMessage(
+                    f"Sijilat does not offer the year {data.financial_year} for CR {data.cr_number}.\n\n"
+                    "The annual report for that year may already have been submitted, or another application for it "
+                    f"may be open. Years Sijilat offers: {', '.join(o for o in year_options if o[:2] == '20') or 'none'}.")
+            _select_detail(selects.nth(0), data.financial_year, "Year")
+            _select_detail(selects.nth(1), AUDIT_FIRM_NAME, "Audit firm")
+            _select_detail(selects.nth(2), data.currency, "Currency")
+            _select_detail(selects.nth(3), "Audited", "Report type")
+            _select_detail(selects.nth(4), data.auditor_opinion, "Auditor's opinion", fuzzy=True)
 
             comm_radio = page.get_by_text("Commercial Companies", exact=True)
             if comm_radio.count() > 0 and comm_radio.first.is_visible():
                 comm_radio.first.click()
 
             click_btn(page, "SAVE AND CONTINUE")
-            on_bs_page = True
+            if not _reached(page, "bs", "Annual Report Details page"):
+                raise UserMessage(
+                    "Sijilat did not accept the Annual Report Details page.\n\nIn the Sijilat window, fill in any "
+                    "field marked in red and click SAVE AND CONTINUE. " + messages.RETRY)
 
         # Step 2c: Financial Position Statement
-        if on_bs_page:
-            print("\n--- Filling Balance Sheet ---")
-            fill_balance_sheet(page, data.balance_sheet_items)
+        if due("bs"):
+            messages.step("filling the balance sheet")
+            fill_balance_sheet(page, data.balance_sheet_items, keep_typed=resumed)
 
-            total_assets = get_table_total(page, "Total Assets")
-            total_eq_liab = get_table_total(page, "Total Equity and Liabilities")
-            print(f"Live Sijilat Totals -> Total Assets: {total_assets} | Total Equity & Liabilities: {total_eq_liab}")
-
-            if round(total_assets, 2) != round(total_eq_liab, 2):
-                raise RuntimeError(f"Live Sijilat totals unbalanced: {total_assets} != {total_eq_liab}")
+            try:
+                total_assets = get_table_total(page, "Total Assets")
+                total_eq_liab = get_table_total(page, "Total Equity and Liabilities")
+                print(f"Sijilat totals -> Total Assets: {total_assets} | Total Equity & Liabilities: {total_eq_liab}")
+                note_sijilat_totals(data, total_assets, total_eq_liab)
+            except (PlaywrightError, ValueError) as e:
+                print(f"[DETAIL] Could not read Sijilat's balance sheet totals: {e}")
 
             click_btn(page, "SAVE AND CONTINUE")
-            on_pnl_page = True
+            if not _reached(page, "pnl", "balance sheet"):
+                raise UserMessage(BS_REFUSED)
 
         # Step 2d: Income Statement
-        if on_pnl_page:
-            print("\n--- Filling Income Statement ---")
-            fill_income_statement(page, data.income_statement_items)
-            check_site_net_result(page, data.reported_net_profit)
+        if due("pnl"):
+            messages.step("filling the income statement")
+            fill_income_statement(page, data.income_statement_items, keep_typed=resumed)
+            check_site_net_result(page, _trusted_profit(data, pdf_path))
             click_btn(page, "SAVE AND CONTINUE")
+            _wait_for_upload_page(page)
 
         # Step 3: Attach, upload, and advance to Review Application
+        messages.step("uploading the audit report")
         upload_annual_report_pdf(page, pdf_path)
 
+        save_review_evidence(page)
         print("\n[DONE - READY FOR FINAL REVIEW]")
-        print("All figures and the Annual Report PDF have been uploaded.")
+        print("All figures and the Annual Report PDF have been entered.")
         print("Review the summary on Sijilat and click SUBMIT when ready.")
+
 
 # ----------------------------------------------------------------------------------------------
 # Postpone / Extension letter flow
@@ -668,7 +925,7 @@ def get_sijilat_page(browser: Browser) -> Page:
         page = sijilat[-1]
     else:
         page = browser.contexts[0].new_page()
-        page.goto(ESERVICES_URL)
+        goto(page, ESERVICES_URL)
     page.bring_to_front()
     page.wait_for_timeout(300)
     print(f"[TAB] Using Sijilat tab: {page.url.split('?')[0]}  ({len(pages)} tab(s) open)")
@@ -681,7 +938,7 @@ def raise_if_logged_out(page: Page):
     if login_btns.count() > 0:
         raise RuntimeError(
             f"Sijilat is logged out in the automation {browsers.selected} window (the session has expired).\n"
-            "Log in again with eKey in that window, then click '1. Extract & Start Sijilat' again."
+            "Log in again with eKey in that window, then click 'Start filing' again."
         )
 
 
@@ -787,8 +1044,9 @@ def _select_postpone_service(page: Page):
 
 
 def _on_postpone_step1(page: Page) -> bool:
+    """Step 1 shows the service name as a choice; Review and Submit can show it too, as the chosen service."""
     pattern = re.compile(rf"^\s*{re.escape(POSTPONE_SERVICE_LABEL)}\s*$", re.IGNORECASE)
-    return page.get_by_text(pattern).locator("visible=true").count() > 0
+    return _shows(page.get_by_text(pattern)) and not _on_review_page(page)
 
 
 def _on_postpone_step2(page: Page) -> bool:
@@ -875,7 +1133,8 @@ def _set_multinational_answer(page: Page, is_multinational: bool):
                 print(f"Multinational Enterprise: selected '{wanted.title()}'.")
                 return
             break
-    print(f"[CHECK] Could not find the Multinational Enterprise Yes/No option; please confirm it is set to '{wanted.title()}'.")
+    review.add(review.DETAILS, f"'Part of a Multinational Enterprise?': the app could not tick '{wanted.title()}'. "
+                              "Check it by hand.")
 
 
 def _unfilled_fields(page: Page) -> list[str]:
@@ -942,14 +1201,15 @@ def _launch_annual_report_service(page: Page):
     if not on_annual_landing:
         card = page.locator("h5.card-title", has_text=re.compile(r"^\s*Annual Report\s*$")).locator("visible=true")
         if card.count() == 0:
-            page.goto(ESERVICES_URL)
-            page.wait_for_load_state("domcontentloaded")
+            goto(page, ESERVICES_URL)
             page.wait_for_timeout(1000)
         raise_if_logged_out(page)
         try:
             card.first.wait_for(state="visible", timeout=20000)
         except Exception:
-            raise RuntimeError(f"The 'Annual Report' service card was not found on {page.url.split('?')[0]}.")
+            print(f"[DETAIL] No 'Annual Report' card on {page.url.split('?')[0]}")
+            raise UserMessage("The app could not find the 'Annual Report' service on Sijilat's E-Services page.\n\n"
+                              "Check that you are signed in to Sijilat in the automation browser window. " + messages.RETRY)
         print("Opening the Annual Report service...")
         card.first.scroll_into_view_if_needed()
         card.first.click()
@@ -972,6 +1232,7 @@ def run_sijilat_postpone(data: PostponeLetter, pdf_path: str):
         print(f"  Audit report expected by: {data.expected_completion_date}")
 
     with browsers.connect() as browser:
+        messages.step("finding the Sijilat window")
         page = get_sijilat_page(browser)
         raise_if_logged_out(page)
 
@@ -988,7 +1249,7 @@ def run_sijilat_postpone(data: PostponeLetter, pdf_path: str):
             if not _on_postpone_step1(page):
                 _launch_annual_report_service(page)
 
-            print("\n--- Selecting 'Annual Report Postpone Letter' ---")
+            messages.step("choosing the 'Annual Report Postpone Letter' service")
             _select_postpone_service(page)
 
             # Click SAVE AND CONTINUE and verify Step 1 actually transitions
@@ -999,13 +1260,13 @@ def run_sijilat_postpone(data: PostponeLetter, pdf_path: str):
                 if _wait_until(page, lambda: not _on_postpone_step1(page), timeout_ms=5000):
                     break
             if not _wait_until(page, lambda: _on_postpone_step2(page), timeout_ms=15000):
-                raise RuntimeError(
-                    "After choosing 'Annual Report Postpone Letter', the CR search page did not open. "
-                    f"URL={page.url}"
-                )
+                print(f"[DETAIL] CR search page did not open; URL={page.url}")
+                raise UserMessage("After choosing 'Annual Report Postpone Letter', Sijilat did not open the company "
+                                  "search page.\n\nLook at the Sijilat window: if a message is showing, close it. "
+                                  + messages.RETRY)
 
         # Step 2a: Search & Select CR
-        print("\n--- Selecting Commercial Registration ---")
+        messages.step("selecting the company (CR)")
         cr_input = find_visible_cr_input(page)
         cr_input.fill(data.cr_number)
         click_btn(page, "SEARCH")
@@ -1014,9 +1275,9 @@ def run_sijilat_postpone(data: PostponeLetter, pdf_path: str):
         try:
             any_cr_row.wait_for(state="visible", timeout=15000)
         except Exception:
-            raise RuntimeError(
-                f"CR {data.cr_number} did not appear in Sijilat's search results. Check the CR in the letter, "
-                "and that this company is linked to your Sijilat account."
+            raise UserMessage(
+                f"Sijilat did not find CR {data.cr_number} (read from the letter) among the companies on this eKey "
+                "account.\n\nCheck the CR number in the letter, and that this company is linked to your Sijilat account."
             )
         exact_row = page.locator("table tr", has_text=data.cr_full).first
         cr_row = exact_row if exact_row.count() > 0 and exact_row.is_visible() else any_cr_row
@@ -1045,18 +1306,18 @@ def run_sijilat_postpone(data: PostponeLetter, pdf_path: str):
         page.wait_for_timeout(1000)
 
         # Step 2b: Multinational Enterprise + Annual Report Details
-        print("\n--- Filling Annual Report Details ---")
+        messages.step("filling the Annual Report Details")
         _set_multinational_answer(page, PART_OF_MULTINATIONAL)
 
         year_select = _find_select_with_option(page, re.compile(r"^\s*20\d{2}\s*$"))
         if year_select is None:
-            raise RuntimeError("Could not find the Year dropdown under Annual Report Details.")
+            raise UserMessage("The app could not find the Year list on Sijilat's Annual Report Details page.\n\n" + messages.RETRY)
         year_options = year_select.locator("option").evaluate_all("els => els.map(o => o.innerText.trim())")
         if data.financial_year not in year_options:
-            raise RuntimeError(
-                f"Year {data.financial_year} is not offered by Sijilat for CR {data.cr_number} "
-                f"(available: {[o for o in year_options if o[:2] == '20']}). "
-                "The annual report or a postpone letter for that year may already have been filed."
+            raise UserMessage(
+                f"Sijilat does not offer the year {data.financial_year} for CR {data.cr_number}.\n\n"
+                "The annual report or a postpone letter for that year may already have been submitted. Years Sijilat "
+                f"offers: {', '.join(o for o in year_options if o[:2] == '20') or 'none'}."
             )
         select_option_fuzzy(year_select, data.financial_year)
         page.wait_for_timeout(800)
@@ -1064,10 +1325,10 @@ def run_sijilat_postpone(data: PostponeLetter, pdf_path: str):
 
         firm_select = _find_select_with_option(page, re.compile(r"TRUST\s+CIRCLE", re.IGNORECASE))
         if firm_select is None:
-            raise RuntimeError(f"Could not find '{AUDIT_FIRM_NAME}' in the Audit firm dropdown.")
-        select_option_fuzzy(firm_select, AUDIT_FIRM_NAME)
-        page.wait_for_timeout(800)
-        print(f"Audit firm -> {_selected_text(firm_select)}")
+            review.add(review.DETAILS, f"Audit firm: '{AUDIT_FIRM_NAME}' was not in Sijilat's list. Choose it by hand.")
+        elif _select_detail(firm_select, AUDIT_FIRM_NAME, "Audit firm", fuzzy=True):  # a doubt goes on the checklist
+            page.wait_for_timeout(800)
+            print(f"Audit firm -> {_selected_text(firm_select)}")
 
         # Sijilat sets the Year itself when a CR is selected, so make sure our choice is still there
         for _ in range(3):
@@ -1077,7 +1338,8 @@ def run_sijilat_postpone(data: PostponeLetter, pdf_path: str):
             select_option_fuzzy(year_select, data.financial_year)
             page.wait_for_timeout(1000)
         if _selected_text(year_select) != data.financial_year:
-            raise RuntimeError(f"Sijilat keeps resetting the Year dropdown to '{_selected_text(year_select)}'.")
+            review.add(review.DETAILS, f"Year: Sijilat kept changing it to '{_selected_text(year_select)}'. "
+                                      f"It should be {data.financial_year}.")
 
         # Cross-check Sijilat's own (read-only) Financial Year End against the letter
         fye_box = page.get_by_placeholder(re.compile(r"Financial Year End", re.IGNORECASE)).locator("visible=true")
@@ -1086,40 +1348,63 @@ def run_sijilat_postpone(data: PostponeLetter, pdf_path: str):
             if site_fye:
                 print(f"Financial Year End on Sijilat -> {site_fye}")
                 if data.financial_year_end and re.sub(r"\D", "", site_fye)[:4] != re.sub(r"\D", "", data.financial_year_end):
-                    print(
-                        f"[CHECK] Sijilat's Financial Year End ({site_fye}) differs from the letter "
-                        f"({data.financial_year_end}). Confirm the year before submitting."
-                    )
+                    review.add(review.DETAILS, f"Sijilat's financial year end ({site_fye}) differs from the letter "
+                                              f"({data.financial_year_end}). Confirm the year.")
 
         leftovers = _unfilled_fields(page)
         for field in leftovers:
-            print(f"[CHECK] Field left empty on Annual Report Details -> {field}")
+            review.add(review.DETAILS, f"A field was left empty: {field}. Fill it in by hand.")
 
         click_btn(page, "SAVE AND CONTINUE")
         _wait_until(page, lambda: _on_upload_step(page) or bool(_popup_message(page)), timeout_ms=20000)
         popup_text = _popup_message(page)
         if popup_text and not _on_upload_step(page):
-            raise RuntimeError(
-                f"Sijilat refused the postpone request for CR {data.cr_full}, year {data.financial_year}:\n{popup_text}"
+            raise UserMessage(
+                f"Sijilat did not accept the postpone request for CR {data.cr_full}, year {data.financial_year}. "
+                f"Sijilat's message:\n\n{popup_text}"
             )
         if not _on_upload_step(page):
-            raise RuntimeError(
-                "Sijilat did not move on to Upload Documents after the Annual Report Details step.\n"
-                f"Messages on page: {_visible_validation_messages(page) or 'none found'}\n"
-                f"Fields still empty: {leftovers or 'none found'}"
+            print(f"[DETAIL] Messages on page: {_visible_validation_messages(page) or 'none'}; empty: {leftovers or 'none'}")
+            raise UserMessage(
+                "Sijilat did not accept the Annual Report Details page.\n\nIn the Sijilat window, fill in any field "
+                "marked in red and click SAVE AND CONTINUE. " + messages.RETRY
             )
 
         # Step 3: Attach the letter as 'Postpone Letter', upload, and advance to Review and Submit
+        messages.step("uploading the letter")
         upload_annual_report_pdf(page, pdf_path, doc_type=POSTPONE_DOC_TYPE)
 
+        save_review_evidence(page)
         print("\n[DONE - READY FOR FINAL REVIEW]")
         print(f"{data.letter_type} letter for {data.company_name} (CR {data.cr_full}, year {data.financial_year}) is uploaded.")
         print("Review the summary on Sijilat and click SUBMIT when ready.")
 
 
+def save_review_evidence(page: Page):
+    """Keeps a screenshot and the HTML of the Review page, as filled, before a person clicks SUBMIT."""
+    run = runlog.current()
+    if not run:
+        return
+    try:
+        folder = run.evidence_dir()
+        shot = os.path.join(folder, "review_page.png")
+        html = os.path.join(folder, "review_page.html")
+        page.screenshot(path=shot, full_page=True)
+        with open(html, "w", encoding="utf-8") as f:
+            f.write(page.content())
+        for path in (shot, html):
+            run.event("evidence", path=path, sha256=runlog.file_sha256(path))
+        print(f"[EVIDENCE] Review page saved: {folder}")
+    except Exception as e:  # evidence must never stop a filing that is otherwise ready
+        print(f"[WARN] Could not save the review page as evidence: {e}")
+
+
 def pick_pdf_file() -> str:
     if len(sys.argv) > 1 and os.path.isfile(sys.argv[1]):
         return os.path.abspath(sys.argv[1])
+
+    import tkinter as tk
+    from tkinter import filedialog
 
     root = tk.Tk()
     root.withdraw()
@@ -1135,10 +1420,9 @@ def pick_pdf_file() -> str:
 
 
 if __name__ == "__main__":
-    import sys
-    import tkinter as tk
-    from tkinter import filedialog
-
+    import appdirs_local
+    if hasattr(appdirs_local, "prepare_temp_dir"):  # keeps temporary files inside the program's data folder
+        appdirs_local.prepare_temp_dir()
     pdf_path = pick_pdf_file()
     submission_data = extract_sijilat_data(pdf_path)
     run_sijilat_draft(submission_data, pdf_path)

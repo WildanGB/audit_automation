@@ -20,6 +20,10 @@ from contextlib import contextmanager
 
 from playwright.sync_api import sync_playwright
 
+import appdirs_local
+import messages
+from messages import UserMessage
+
 CHROME = "Google Chrome"
 EDGE = "Microsoft Edge"
 FIREFOX = "Firefox"
@@ -36,18 +40,19 @@ _INSTALL_ROOTS = (_PROGRAM_FILES, _PROGRAM_FILES_X86, _LOCAL_APPDATA)
 CHROMIUM = {
     CHROME: {
         "port": 9222,
-        "profile": r"C:\Temp\ChromeSijilat",
+        "profile": "Chrome",  # folder name under data/browser-profiles
         "exe": r"Google\Chrome\Application\chrome.exe",
-        "args": [],
+        # A new profile would otherwise open Chrome's sign-in/welcome page instead of Sijilat
+        "args": ["--no-first-run", "--no-default-browser-check"],
     },
     EDGE: {
         "port": 9223,
-        "profile": r"C:\Temp\EdgeSijilat",
+        "profile": "Edge",
         "exe": r"Microsoft\Edge\Application\msedge.exe",
         "args": ["--no-first-run", "--no-default-browser-check"],
     },
 }
-FIREFOX_PROFILE = r"C:\Temp\FirefoxSijilat"
+FIREFOX_PROFILE = "Firefox"
 
 # The browser used by connect(); the GUI sets this before each run
 selected = CHROME
@@ -78,7 +83,7 @@ def launch_chromium(name: str):
     subprocess.Popen([
         exe,
         f"--remote-debugging-port={cfg['port']}",
-        f"--user-data-dir={cfg['profile']}",
+        f"--user-data-dir={appdirs_local.browser_profile_dir(cfg['profile'])}",
         *cfg["args"],
         SIJILAT_URL,
     ])
@@ -86,9 +91,10 @@ def launch_chromium(name: str):
         time.sleep(0.5)
         if is_debug_running(name):
             return
-    raise RuntimeError(
-        f"{name} was started but is not accepting automation on port {cfg['port']}. "
-        f"Close every {name} window that was opened by this app and try again."
+    print(f"[DETAIL] {name} started but port {cfg['port']} did not answer.")
+    raise messages.UserMessage(
+        f"{name} opened, but the app could not connect to it.\n\n"
+        f"Close every {name} window that this app opened, then press 'Start filing' again."
     )
 
 
@@ -104,15 +110,33 @@ def connect():
     if not is_debug_running(name):
         # Only the command-line entry point can prompt; the GUI opens the window and waits for login beforehand
         if sys.stdin is None or not sys.stdin.isatty():
-            raise RuntimeError(f"The {name} automation window is not open. Click '1. Extract & Start Sijilat' again.")
+            raise messages.UserMessage(f"The {name} window the app uses is not open.\n\n"
+                                       "Press 'Start filing' again to open it.")
         launch_chromium(name)
         launched = True
 
     with sync_playwright() as p:
         browser = p.chromium.connect_over_cdp(_endpoint(name))
-        if launched:
-            input(f"\n[ACTION REQUIRED] Log into Sijilat via eKey in the opened {name} window, then press ENTER here to continue...")
-        yield browser
+        try:
+            if launched:
+                input(f"\n[ACTION REQUIRED] Log into Sijilat via eKey in the opened {name} window, then press ENTER here to continue...")
+            yield browser
+        finally:
+            _disconnect(browser)
+
+
+def _disconnect(browser) -> None:
+    """
+    Detaches from the Chrome/Edge window without closing it.
+
+    For a browser reached with connect_over_cdp, Playwright's close() only disconnects: the window and every
+    tab (also tabs the app opened) stay open for the person to review and SUBMIT. It also removes the
+    playwright-artifacts folder the connection made in TEMP, which leaving the 'with' block alone does not.
+    """
+    try:
+        browser.close()
+    except Exception as e:  # noqa: BLE001 - the window may already be gone; nothing to clean up then
+        print(f"[BROWSER] Could not detach cleanly: {e}")
 
 
 class _FirefoxSession:
@@ -134,13 +158,14 @@ class FirefoxHost:
     def is_open(self) -> bool:
         return self._context is not None
 
-    def run(self, func, stop_event: threading.Event | None = None, cancel_file: str | None = None,
+    def run(self, func, stop_event: threading.Event | None = None, cancel_in=None,
             cancel_exc: type[BaseException] = KeyboardInterrupt):
         """
         Runs func() on the Firefox thread and returns its result.
 
-        If stop_event is set, cancel_exc is raised at the next line executed in cancel_file. Raising only in our
-        own code (never inside Playwright's internals) keeps the connection, and so the window, alive.
+        If stop_event is set, cancel_exc is raised at the next line run in one of the cancel_in modules (the app's
+        own code). Raising only there, never inside Playwright's internals, keeps the connection, and so the
+        window, alive.
         """
         if self._thread is None or not self._thread.is_alive():
             self._thread = threading.Thread(target=self._loop, daemon=True)
@@ -149,7 +174,7 @@ class FirefoxHost:
         outcome: dict = {}
         self.busy = True
         try:
-            self._jobs.put((func, stop_event, cancel_file, cancel_exc, outcome, done))
+            self._jobs.put((func, stop_event, cancel_in, cancel_exc, outcome, done))
             while not done.wait(0.2):
                 pass
         finally:
@@ -165,7 +190,8 @@ class FirefoxHost:
     def session(self) -> _FirefoxSession:
         """Only valid from code running inside run()."""
         if self._context is None:
-            raise RuntimeError("The Firefox automation window is not open. Click '1. Extract & Start Sijilat' again.")
+            raise messages.UserMessage("The Firefox window the app uses is not open.\n\n"
+                                       "Press 'Start filing' again to open it.")
         return _FirefoxSession(self._context)
 
     def close(self):
@@ -177,13 +203,13 @@ class FirefoxHost:
     def _loop(self):
         while True:
             try:
-                func, stop_event, cancel_file, cancel_exc, outcome, done = self._jobs.get(timeout=0.1)
+                func, stop_event, cancel_in, cancel_exc, outcome, done = self._jobs.get(timeout=0.1)
             except queue.Empty:
                 self._pump()
                 continue
             try:
-                if stop_event is not None and cancel_file:
-                    sys.settrace(_cancel_tracer(stop_event, cancel_file, cancel_exc))
+                if stop_event is not None and cancel_in:
+                    sys.settrace(cancel_tracer(stop_event, cancel_in, cancel_exc))
                 outcome["result"] = func()
             except BaseException as e:
                 outcome["error"] = e
@@ -216,14 +242,14 @@ class FirefoxHost:
                 pass
         self._shutdown()
 
-        # A packaged .exe would otherwise look for browsers inside its own folder
-        os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", os.path.join(_LOCAL_APPDATA, "ms-playwright"))
+        # Firefox for automation is kept in the program's own data folder, like everything else the app stores
+        os.environ["PLAYWRIGHT_BROWSERS_PATH"] = appdirs_local.playwright_browsers_dir()
         self._playwright = sync_playwright().start()
         try:
             if not os.path.isfile(self._playwright.firefox.executable_path):
                 _install_firefox()
             context = self._playwright.firefox.launch_persistent_context(
-                FIREFOX_PROFILE, headless=False, no_viewport=True
+                appdirs_local.browser_profile_dir(FIREFOX_PROFILE), headless=False, no_viewport=True
             )
         except BaseException:
             self._shutdown()
@@ -254,33 +280,66 @@ class FirefoxHost:
                     pass
 
 
-def _cancel_tracer(stop_event: threading.Event, cancel_file: str, cancel_exc: type[BaseException]):
+def cancel_tracer(stop_event: threading.Event, modules, cancel_exc: type[BaseException]):
+    """
+    A trace function for sys.settrace that makes Stop work safely.
+
+    Once stop_event is set, cancel_exc is raised at the next line of the app's own code (the named modules),
+    never inside Playwright or another library. Stopping in the middle of a library call can leave the browser
+    connection hanging and the app stuck; between our own lines it ends cleanly. It is raised once only, so
+    clean-up code that runs afterwards (finally blocks, the run log) is not interrupted again.
+    Modules are matched by name, which also works in the packaged app.
+    """
+    names = {modules} if isinstance(modules, str) else set(modules)
+    raised = [False]
+
     def local(frame, event, arg):
-        if event == "line" and stop_event.is_set():
+        if event == "line" and not raised[0] and stop_event.is_set():
+            raised[0] = True
             raise cancel_exc()
         return local
 
     def tracer(frame, event, arg):
-        return local if frame.f_code.co_filename == cancel_file else None
+        if raised[0]:
+            return None
+        return local if frame.f_globals.get("__name__") in names else None
 
     return tracer
 
 
+FIREFOX_DOWNLOAD_TIMEOUT = 15 * 60  # seconds; a stalled download must not hang the app for ever
+
+FIREFOX_DOWNLOAD_FAILED = (
+    "The app needs to download its own copy of Firefox (about 100 MB) the first time Firefox is used, "
+    "and the download did not work.\n\n"
+    "Check the internet connection and try again, or choose Google Chrome or Microsoft Edge instead."
+)
+
+
 def _install_firefox():
-    """One-time download of Playwright's Firefox build (needs internet)."""
+    """One-time download of Playwright's Firefox build (needs internet). Details go to the log only."""
     from playwright._impl._driver import compute_driver_executable, get_driver_env
 
     print("[FIREFOX] First use on this computer: downloading the automation copy of Firefox (about 100 MB)...")
-    result = subprocess.run(
-        [*compute_driver_executable(), "install", "firefox"],
-        env=get_driver_env(),
-        capture_output=True,
-        text=True,
-        errors="replace",
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+    try:
+        result = subprocess.run(
+            [*compute_driver_executable(), "install", "firefox"],
+            env=get_driver_env(),
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=FIREFOX_DOWNLOAD_TIMEOUT,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except subprocess.TimeoutExpired:
+        print(f"[FIREFOX] The download did not finish within {FIREFOX_DOWNLOAD_TIMEOUT // 60} minutes.")
+        raise UserMessage(FIREFOX_DOWNLOAD_FAILED) from None
+    except OSError as e:
+        print(f"[FIREFOX] Could not start the download: {e}")
+        raise UserMessage(FIREFOX_DOWNLOAD_FAILED) from None
     if result.returncode != 0:
-        raise RuntimeError(f"Firefox download failed:\n{(result.stderr or result.stdout).strip()[-800:]}")
+        print("[FIREFOX] Download failed:\n" + (result.stderr or result.stdout or "").strip())
+        raise UserMessage(FIREFOX_DOWNLOAD_FAILED)
     print("[FIREFOX] Download complete.")
 
 

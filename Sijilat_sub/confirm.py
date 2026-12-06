@@ -5,6 +5,9 @@ The GUI replaces `handler` with a Yes/No dialog. From the command line the quest
 With no way to ask, the answer is always No.
 """
 import sys
+import time
+
+import runlog
 
 
 def _ask_in_terminal(title: str, message: str) -> bool:
@@ -19,6 +22,11 @@ handler = _ask_in_terminal
 def require(title: str, message: str) -> None:
     """Continues only if a person approves; otherwise stops the run."""
     print(f"[CONFIRM] {title}: {message}")
-    if not handler(title, message):
+    started = time.monotonic()
+    approved = handler(title, message)
+    run = runlog.current()
+    if run:
+        run.event("approval", title=title, message=message, answer=approved, seconds=round(time.monotonic() - started, 3))
+    if not approved:
         raise RuntimeError(f"Stopped, not approved: {title}. {message}")
     print("[CONFIRM] Approved.")

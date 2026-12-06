@@ -8,29 +8,60 @@ import difflib
 from typing import Literal
 import pymupdf
 from pydantic import BaseModel, Field
-from dotenv import load_dotenv, find_dotenv
+from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from google.genai.errors import APIError
-import confirm
+import appdirs_local
+import messages
+import review
 
 def get_base_dir() -> str:
-    if getattr(sys, "frozen", False):
-        return os.path.dirname(sys.executable)
-    return os.path.dirname(os.path.abspath(__file__))
+    return appdirs_local.program_dir()
 
 
 BASE_DIR = get_base_dir()
-CACHE_DIR = os.path.join(BASE_DIR, ".cache")
-CACHE_VERSION = 2  # raise this whenever the extracted fields or their checks change
+# Everything the app stores lives in the program folder's "data" folder (appdirs_local). Nothing is created
+# or copied when this module is imported, so a read-only folder cannot crash the app before its window opens.
+CACHE_VERSION = 3  # raise this whenever the extracted fields or their checks change
 UPLOAD_LIMIT_BYTES = int(1.95 * 1024 * 1024)  # Sijilat's cap is 2 MB
 TOLERANCE = 0.05
+CANDIDATE_MODELS = ["gemini-2.5-flash", "gemini-3.5-flash-lite"]
 
-local_env = os.path.join(BASE_DIR, ".env")
-if os.path.isfile(local_env):
-    load_dotenv(local_env)
-else:
-    load_dotenv(find_dotenv())
+
+def __getattr__(name: str):
+    """Old callers read sem_map.CACHE_DIR; it is worked out on first use so importing creates no folder."""
+    if name == "CACHE_DIR":
+        return appdirs_local.cache_dir()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def env_file() -> str:
+    """The only .env the app reads: the one in the program folder, never one in a parent or working folder."""
+    return os.path.join(appdirs_local.program_dir(), ".env")
+
+
+def load_env() -> None:
+    """Loads <program folder>/.env if it is there; values already set in the environment win."""
+    path = env_file()
+    if os.path.isfile(path):
+        load_dotenv(path)
+
+
+load_env()
+
+
+def gemini_key() -> str:
+    """The AI reading key; raises a plain message naming the one file it must be put in when it is missing."""
+    load_env()  # read again, so a key added while the app is open is picked up
+    key = os.environ.get("GEMINI_API_KEY", "").strip()
+    if key:
+        return key
+    print(f"[SETUP] No AI reading key. Add a line GEMINI_API_KEY=<key> to {env_file()}")
+    raise messages.UserMessage(
+        "The app's AI reading key is missing, so it cannot read this document.\n\n"
+        f"Ask whoever installed the app to put the key in this file:\n{env_file()}\n\n"
+        "Then press 'Start filing' again.")
 
 BalanceSheetSection = Literal[
     "Non-Current Assets",
@@ -202,10 +233,7 @@ def build_prompt_payload(pdf_path: str, prompt_text: str) -> list:
     if not os.path.isfile(pdf_path):
         raise FileNotFoundError(f"Audit PDF not found: {pdf_path}")
 
-    size_mb = os.path.getsize(pdf_path) / (1024 * 1024)
-    if size_mb > 2.0:
-        get_ready_upload_pdf(pdf_path)  # prepare the upload copy now, so a file that cannot be shrunk fails early
-
+    # The smaller upload copy is made only at the upload step: reading the figures never depends on it.
     doc = pymupdf.open(pdf_path)
     total_pages = len(doc)
 
@@ -289,10 +317,10 @@ def build_prompt_payload(pdf_path: str, prompt_text: str) -> list:
     print(f"[PDF SLICER] Pages 1-indexed -> Text: {text_pages} | Scanned Images: {image_pages}")
     return contents
 
-def normalize_labels(data: SijilatSubmission, guesses: list[str] | None = None) -> SijilatSubmission:
+def normalize_labels(data: SijilatSubmission, guesses: list | None = None) -> SijilatSubmission:
     """
     Snaps labels to exact Sijilat spellings and merges duplicate (section, label) rows.
-    Every label that is not an exact match is described in `guesses` so a person can approve it.
+    Every label that is not an exact match is added to `guesses` as [Sijilat page, what to check].
     """
     guesses = [] if guesses is None else guesses
 
@@ -302,9 +330,13 @@ def normalize_labels(data: SijilatSubmission, guesses: list[str] | None = None) 
             item.sijilat_label = exact[0]
             return
         close = difflib.get_close_matches(item.sijilat_label, allowed, n=1, cutoff=0.6)
+        if not close:  # no similar row: the section's catch-all row, as the prompt asks for
+            close = [lbl for lbl in allowed if lbl.lower() in ("others", "other")]
         if not close:
             raise ValueError(f"'{item.sijilat_label}' is not a Sijilat label in section '{item.section}'.")
-        guesses.append(f"[{item.section}] '{item.sijilat_label}' -> '{close[0]}' ({item.amount:,.2f})")
+        page = review.INCOME if item.section.startswith("Income Statement") else review.BALANCE_SHEET
+        guesses.append([page, f"The report line read as '{item.sijilat_label}' ({review.money(item.amount)}) was "
+                              f"entered in the closest Sijilat row, '{close[0]}'. Check it belongs there."])
         item.sijilat_label = close[0]
 
     merged_bs: dict[tuple[str, str], BSLineItem] = {}
@@ -413,14 +445,81 @@ def validate_income_statement(data: SijilatSubmission) -> None:
     print(f"[OK] Income statement adds up to net profit/(loss) {mapped}")
 
 
-def validate_submission(data: SijilatSubmission) -> None:
+def validate_submission(data: SijilatSubmission, pdf_path: str | None = None) -> None:
+    """
+    Arithmetic checks, plus (with pdf_path) the block checks against the PDF's own equity statement and
+    cash flow. Those catch a misread that still balances (e.g. profit and a current account off by the
+    same amount). A failure raises ValueError, so the extraction is retried with the reason.
+    """
     validate_balance(data)
     validate_income_statement(data)
+    if pdf_path is not None:
+        import reconcile  # imported here: reconcile imports sem_map
+
+        failed = [f.line() for f in reconcile.cross_check(data, pdf_path) if f.blocks]
+        if failed:
+            raise ValueError(
+                "Extracted figures disagree with the report's statement of changes in equity / cash flows:\n"
+                + "\n".join(failed)
+            )
+
+
+def balance_sheet_problem(data: SijilatSubmission) -> str | None:
+    """
+    At most one plain-words item for the balance sheet, naming the side that disagrees with the report's printed
+    total and by how much. One misread line must not look like two or three separate problems on the checklist.
+    """
+    money = review.money
+    if not data.balance_sheet_items:
+        return ("The app could not read any balance sheet figures from the report. "
+                "Enter the balance sheet from the signed report.")
+    assets = round(sum(x.amount for x in data.balance_sheet_items if "Assets" in x.section), 2)
+    eq_liab = round(sum(
+        x.amount for x in data.balance_sheet_items if x.section in ("Equity", "Non-Current Liabilities", "Current Liabilities")
+    ), 2)
+    printed_assets, printed_eq = data.reported_total_assets, data.reported_total_equity_and_liabilities
+    assets_off = abs(assets - printed_assets) > TOLERANCE
+    eq_off = abs(eq_liab - printed_eq) > TOLERANCE
+    if assets_off and eq_off:
+        return (f"Neither side of the balance sheet matches the report: the asset lines the app read add up to "
+                f"{money(assets)} against printed total assets of {money(printed_assets)}, and the equity and "
+                f"liability lines add up to {money(eq_liab)} against a printed {money(printed_eq)}. Compare each "
+                "line with the signed report.")
+    if assets_off:
+        return (f"The asset lines the app read add up to {money(assets)}, but the report prints total assets of "
+                f"{money(printed_assets)} (a difference of {money(abs(assets - printed_assets))}). Compare each "
+                "asset line with the signed report.")
+    if eq_off:
+        return (f"The equity and liability lines the app read add up to {money(eq_liab)}, but the report prints "
+                f"{money(printed_eq)} (a difference of {money(abs(eq_liab - printed_eq))}). Compare each equity "
+                "and liability line with the signed report.")
+    if abs(assets - eq_liab) > TOLERANCE:
+        return (f"The figures the app read do not balance: total assets {money(assets)}, equity plus "
+                f"liabilities {money(eq_liab)}. Compare each line with the signed report.")
+    return None
+
+
+def figure_problems(data: SijilatSubmission, pdf_path: str | None = None) -> list[tuple[str, str]]:
+    """
+    The arithmetic checks in plain words, as (Sijilat page, what to check). Empty when everything adds up.
+    Used for the review checklist when the figures still disagree after the extraction has been retried.
+    Both checks always run. With pdf_path the profit is judged against the report's own equity statement and
+    cash flow (checks.trusted_profit), so this list and checks.to_review never contradict each other.
+    """
+    import checks  # imported here: checks imports reconcile, which reads sem_map.TOLERANCE
+
+    problems = []
+    bs = balance_sheet_problem(data)
+    if bs:
+        problems.append((review.BALANCE_SHEET, bs))
+    profit = checks.profit_problem(data, pdf_path)
+    if profit:
+        problems.append((review.INCOME, profit))
+    return problems
 
 
 def get_cache_path(pdf_path: str) -> str:
-    os.makedirs(CACHE_DIR, exist_ok=True)
-    return os.path.join(CACHE_DIR, f"{file_digest(pdf_path)}_v{CACHE_VERSION}.json")
+    return os.path.join(appdirs_local.cache_dir(), f"{file_digest(pdf_path)}_v{CACHE_VERSION}.json")
 
 
 def save_cache(cache_file: str, data: BaseModel) -> None:
@@ -430,6 +529,30 @@ def save_cache(cache_file: str, data: BaseModel) -> None:
     os.replace(tmp_path, cache_file)
 
 
+def save_extraction(cache_file: str, data: SijilatSubmission, guesses: list, checked: bool = False) -> None:
+    """
+    Saves the extraction with the row guesses made for it, so a later run can list them for review too.
+    `checked` says whether it passed every check: only a checked reading is reused without asking Gemini again.
+    """
+    tmp_path = cache_file + ".tmp"
+    with open(tmp_path, "w", encoding="utf-8") as f:
+        json.dump({"submission": data.model_dump(), "guesses": guesses, "checked": bool(checked)}, f, indent=2)
+    os.replace(tmp_path, cache_file)
+
+
+def load_extraction(cache_file: str) -> tuple[SijilatSubmission, list, bool | None] | None:
+    """(reading, guesses, checked); checked is None for a file saved before the flag existed."""
+    try:
+        with open(cache_file, "r", encoding="utf-8") as f:
+            saved = json.load(f)
+        checked = saved.get("checked")
+        return (SijilatSubmission.model_validate(saved["submission"]), list(saved.get("guesses", [])),
+                None if checked is None else bool(checked))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+        print(f"[CACHE] Ignoring an unreadable saved extraction: {e}")
+        return None
+
+
 def get_ready_upload_pdf(pdf_path: str) -> str:
     """Returns the original PDF if small enough, otherwise a compressed copy made from exactly this file's content."""
     size = os.path.getsize(pdf_path)
@@ -437,7 +560,7 @@ def get_ready_upload_pdf(pdf_path: str) -> str:
         return os.path.abspath(pdf_path)
 
     # One folder per file content; the file keeps its own name for Sijilat
-    out_path = os.path.join(CACHE_DIR, "upload", file_digest(pdf_path), os.path.basename(pdf_path))
+    out_path = os.path.join(appdirs_local.cache_dir(), "upload", file_digest(pdf_path), os.path.basename(pdf_path))
     if os.path.isfile(out_path) and os.path.getsize(out_path) <= UPLOAD_LIMIT_BYTES:
         return out_path
 
@@ -498,27 +621,92 @@ def detect_explicit_opinion(pdf_path: str) -> str | None:
     return result
 
 
-def extract_sijilat_data(pdf_path: str, use_cache: bool = True) -> SijilatSubmission:
-    cache_file = get_cache_path(pdf_path)
-    explicit_op = detect_explicit_opinion(pdf_path)
-    if use_cache and os.path.isfile(cache_file):
-        try:
-            with open(cache_file, "r", encoding="utf-8") as f:
-                data = SijilatSubmission.model_validate_json(f.read())
-            if explicit_op is not None:
-                data.auditor_opinion = explicit_op
-            validate_submission(data)
-        except ValueError as e:
-            print(f"[CACHE] Ignoring a saved extraction that no longer passes the checks: {e}")
-        else:
-            save_cache(cache_file, data)
-            print(f"[CACHE HIT] Loaded validated extraction for {data.company_name} (CR: {data.cr_number}) | Opinion: {data.auditor_opinion}")
-            return data
+def _list_for_review(data: SijilatSubmission, guesses: list, explicit_op: str | None,
+                     pdf_path: str | None = None) -> None:
+    """Adds the extraction's doubts to the review checklist; the filing goes ahead either way."""
+    for page, text in figure_problems(data, pdf_path):
+        review.add(page, text)
+    for page, text in guesses:
+        review.add(page, text)
+    if explicit_op is None:
+        review.add(review.DETAILS,
+                   f"Auditor's opinion: the app chose '{data.auditor_opinion}' but could not confirm it from the "
+                   "report's text (the page may be scanned). Check it against the signed report.")
 
-    api_key = os.environ.get("GEMINI_API_KEY")
-    if not api_key:
-        raise EnvironmentError("GEMINI_API_KEY not found. Add GEMINI_API_KEY=your_key to your .env file.")
 
+def _save_quietly(cache_file: str | None, data: SijilatSubmission, guesses: list, checked: bool) -> None:
+    """A saved reading only spares a later Gemini call, so a folder that cannot be written never stops a filing."""
+    if cache_file is None:
+        return
+    try:
+        save_extraction(cache_file, data, guesses, checked)
+    except OSError as e:
+        print(f"[CACHE] Could not save this reading; the next run reads the report again. ({e})")
+
+
+def _cache_file(pdf_path: str) -> str | None:
+    """Where this report's reading is saved, or None when the data folder cannot be used."""
+    try:
+        return get_cache_path(pdf_path)
+    except OSError as e:
+        print(f"[CACHE] The data folder cannot be used; the reading will not be saved. ({e})")
+        return None
+
+
+def _reuse_older_reading(pdf_path: str, cache_file: str) -> None:
+    """
+    Keeps a reading saved by v2.2 if it agrees with the report's own equity statement and cash flow, so it is
+    not sent to Gemini again. A reading that disagrees (like Sample E's) is left alone and read afresh.
+    """
+    old = os.path.join(os.path.dirname(cache_file), f"{file_digest(pdf_path)}_v2.json")
+    if not os.path.isfile(old):
+        return
+    try:
+        with open(old, "r", encoding="utf-8") as f:
+            data = SijilatSubmission.model_validate_json(f.read())
+        validate_submission(data, pdf_path)
+    except (OSError, ValueError) as e:
+        print(f"[SAVED] The earlier reading of this report disagrees with its statements; reading it again. ({e})")
+        return
+    _save_quietly(cache_file, data, [], checked=True)
+
+
+def _passes_checks(data: SijilatSubmission, pdf_path: str) -> bool:
+    try:
+        validate_submission(data, pdf_path)
+        return True
+    except ValueError as e:
+        print(f"[SAVED] The saved reading does not pass the checks: {e}")
+        return False
+
+
+def _load_saved(pdf_path: str, cache_file: str | None) -> tuple[SijilatSubmission, list, bool] | None:
+    """This report's saved reading as (reading, guesses, checked), or None when there is none."""
+    if cache_file is None:
+        return None
+    if not os.path.isfile(cache_file):
+        _reuse_older_reading(pdf_path, cache_file)
+    if not os.path.isfile(cache_file):
+        return None
+    saved = load_extraction(cache_file)
+    if saved is None:
+        return None
+    data, guesses, checked = saved
+    if checked is None:  # saved before the flag existed: check it once now instead of trusting it blindly
+        checked = _passes_checks(data, pdf_path)
+        _save_quietly(cache_file, data, guesses, checked)
+    return data, guesses, checked
+
+
+def _doubt_count(data: SijilatSubmission, pdf_path: str) -> int:
+    """How many things look wrong in a reading; used to choose between a saved reading and a new one."""
+    import reconcile  # imported here: reconcile imports sem_map
+
+    failed = sum(1 for f in reconcile.cross_check(data, pdf_path) if f.blocks)
+    return len(figure_problems(data, pdf_path)) + failed
+
+
+def _build_prompt() -> str:
     prompt = f"""
     You are extracting financial statement figures from a Bahraini audit report to populate the Sijilat government portal.
 
@@ -549,101 +737,155 @@ def extract_sijilat_data(pdf_path: str, use_cache: bool = True) -> SijilatSubmis
     ALLOWED INCOME STATEMENT LABELS:
     {json.dumps(SIJILAT_PNL_LABELS, indent=2)}
     """
+    return prompt
 
-    contents = build_prompt_payload(pdf_path, prompt)
-    client = genai.Client(
-        api_key=api_key,
-        http_options=types.HttpOptions(api_version="v1beta"),
+
+INCOMPLETE_NOTE = ("\nCORRECTION REQUIRED: your previous answer was cut off or empty. Return the complete JSON "
+                   "object with every field.")
+
+
+def _ask_gemini(client, contents: list, config, pass_no: int):
+    """One answer from the first model that responds; a busy model is tried twice, then the next model."""
+    last_err = None
+    for model_name in CANDIDATE_MODELS:
+        for attempt in range(2):
+            try:
+                print(f"[GEMINI] Querying {model_name} (pass {pass_no}, attempt {attempt + 1})...")
+                return client.models.generate_content(model=model_name, contents=contents, config=config)
+            except APIError as e:
+                last_err = e
+                if e.code == 404:
+                    print(f"[WARN] {model_name} unavailable (404). Switching model...")
+                    break
+                if e.code in (429, 503):
+                    print(f"[WARN] {model_name} returned {e.code}. Retrying/switching...")
+                    time.sleep(2)
+                    continue
+                raise
+    raise RuntimeError(f"All Gemini models temporarily unavailable. Last error: {last_err}")
+
+
+def _correction_note(ve: ValueError, data: SijilatSubmission, pdf_path: str) -> str:
+    """The reason the last reading failed, for the next pass. The profit target is the trusted one, so a
+    misread printed profit never pushes Gemini to change income and expense lines that were right."""
+    import checks  # imported here: checks imports reconcile, which reads sem_map.TOLERANCE
+
+    assets_sum = sum(x.amount for x in data.balance_sheet_items if "Assets" in x.section)
+    eq_liab_sum = sum(
+        x.amount for x in data.balance_sheet_items
+        if x.section in ("Equity", "Non-Current Liabilities", "Current Liabilities")
     )
+    asset_diff = round(assets_sum - data.reported_total_assets, 2)
+    eq_diff = round(eq_liab_sum - data.reported_total_equity_and_liabilities, 2)
+    profit = checks.trusted_profit(data, pdf_path)
+    profit_note = ""
+    if abs(profit - data.reported_net_profit) > TOLERANCE:
+        profit_note = (f" The report's statement of changes in equity / cash flows show {profit} for the year, but "
+                       f"you read the printed profit as {data.reported_net_profit}; re-read the printed profit too.")
+
+    print(f"[RETRY] {ve}\n[RETRY] Re-verifying scanned digits (Assets diff: {asset_diff:+}, Eq+Liab diff: {eq_diff:+})...")
+    return (
+        f"\nCORRECTION REQUIRED: Your previous extraction failed an accounting check:\n{ve}\n"
+        f"- Extracted Assets sum = {assets_sum} vs Printed Total Assets = {data.reported_total_assets} (difference: {asset_diff:+})\n"
+        f"- Extracted Equity+Liabilities sum = {eq_liab_sum} vs Printed Total Equity & Liabilities = {data.reported_total_equity_and_liabilities} (difference: {eq_diff:+})\n"
+        "Re-examine every digit in the scanned Statement of Financial Position image carefully:\n"
+        "1. Check if an opening parenthesis '(' was misread as a leading digit like '3' or '1' (e.g. '(3,778)' is -3778.0, NOT -37778.0).\n"
+        "2. Check single-digit OCR confusions (5 vs 8, 6 vs 8, 3 vs 8, 8 vs 9, 1 vs 7) until Assets == Total Assets and Equity+Liabilities == Total Equity and Liabilities.\n"
+        f"3. Income minus expenses must equal the net profit/(loss) for the year ({profit}); "
+        f"currently {net_profit(data.income_statement_items)}. Do not include other comprehensive income.{profit_note}\n"
+        "4. If the error above mentions the statement of changes in equity or cash flows, the profit and each "
+        "equity line must match the CURRENT-year figures printed there."
+    )
+
+
+def read_with_gemini(pdf_path: str, explicit_op: str | None = None) -> tuple[SijilatSubmission, list, bool]:
+    """
+    Up to three readings, each retried with the reason the last one failed: a check, or an answer that came back
+    cut off or empty. Returns the last usable reading, its row guesses, and whether it passed every check.
+    Raises messages.UserMessage when no pass gave a usable answer at all.
+    """
+    api_key = gemini_key()
+    contents = build_prompt_payload(pdf_path, _build_prompt())
+    client = genai.Client(api_key=api_key, http_options=types.HttpOptions(api_version="v1beta"))
     config = types.GenerateContentConfig(
         response_mime_type="application/json",
         response_schema=SijilatSubmission,
         temperature=0.0,
     )
 
-    candidate_models = ["gemini-2.5-flash", "gemini-3.5-flash-lite"]
-    last_err = None
+    reading: tuple[SijilatSubmission, list] | None = None
     correction_note = ""
-
     for validation_pass in range(3):
-        pass_contents = list(contents)
-        if correction_note:
-            pass_contents.append(correction_note)
-
-        response = None
-        for model_name in candidate_models:
-            for attempt in range(2):
-                try:
-                    print(f"[GEMINI] Querying {model_name} (pass {validation_pass + 1}, attempt {attempt + 1})...")
-                    response = client.models.generate_content(
-                        model=model_name,
-                        contents=pass_contents,
-                        config=config,
-                    )
-                    break
-                except APIError as e:
-                    last_err = e
-                    if e.code == 404:
-                        print(f"[WARN] {model_name} unavailable (404). Switching model...")
-                        break
-                    if e.code in (429, 503):
-                        print(f"[WARN] {model_name} returned {e.code}. Retrying/switching...")
-                        time.sleep(2)
-                        continue
-                    raise
-            if response is not None:
-                break
-
-        if response is None:
-            raise RuntimeError(f"All Gemini models temporarily unavailable. Last error: {last_err}")
-
-        data = SijilatSubmission.model_validate_json(response.text)
-        guesses: list[str] = []
+        pass_contents = list(contents) + ([correction_note] if correction_note else [])
+        response = _ask_gemini(client, pass_contents, config, validation_pass + 1)
+        try:
+            data = SijilatSubmission.model_validate_json(getattr(response, "text", None) or "")
+        except ValueError as e:  # pydantic's ValidationError: the answer was cut off, empty or blocked
+            print(f"[RETRY] The reading came back incomplete or empty; asking again. ({str(e)[:300]})")
+            correction_note = INCOMPLETE_NOTE
+            continue
+        guesses: list = []
         try:
             data = normalize_labels(data, guesses)
             if explicit_op is not None:
                 data.auditor_opinion = explicit_op
-            validate_submission(data)
-            break
+            reading = (data, guesses)
+            validate_submission(data, pdf_path)
+            return data, guesses, True
         except ValueError as ve:
-            last_err = ve
+            reading = (data, guesses)
             if validation_pass < 2:
-                assets_sum = sum(x.amount for x in data.balance_sheet_items if "Assets" in x.section)
-                eq_liab_sum = sum(
-                    x.amount for x in data.balance_sheet_items
-                    if x.section in ("Equity", "Non-Current Liabilities", "Current Liabilities")
-                )
-                asset_diff = round(assets_sum - data.reported_total_assets, 2)
-                eq_diff = round(eq_liab_sum - data.reported_total_equity_and_liabilities, 2)
-
-                print(f"[RETRY] {ve}\n[RETRY] Re-verifying scanned digits (Assets diff: {asset_diff:+}, Eq+Liab diff: {eq_diff:+})...")
-                correction_note = (
-                    f"\nCORRECTION REQUIRED: Your previous extraction failed an accounting check:\n{ve}\n"
-                    f"- Extracted Assets sum = {assets_sum} vs Printed Total Assets = {data.reported_total_assets} (difference: {asset_diff:+})\n"
-                    f"- Extracted Equity+Liabilities sum = {eq_liab_sum} vs Printed Total Equity & Liabilities = {data.reported_total_equity_and_liabilities} (difference: {eq_diff:+})\n"
-                    "Re-examine every digit in the scanned Statement of Financial Position image carefully:\n"
-                    "1. Check if an opening parenthesis '(' was misread as a leading digit like '3' or '1' (e.g. '(3,778)' is -3778.0, NOT -37778.0).\n"
-                    "2. Check single-digit OCR confusions (5 vs 8, 6 vs 8, 3 vs 8, 8 vs 9, 1 vs 7) until Assets == Total Assets and Equity+Liabilities == Total Equity and Liabilities.\n"
-                    f"3. Income minus expenses must equal the printed net profit/(loss) ({data.reported_net_profit}); "
-                    f"currently {net_profit(data.income_statement_items)}. Do not include other comprehensive income."
-                )
+                correction_note = _correction_note(ve, data, pdf_path)
             else:
-                raise
+                print(f"[CHECK] The figures still disagree after 3 readings; they will be filled in and listed "
+                      f"for review. ({ve})")
 
-    if guesses:
-        confirm.require(
-            "Check guessed Sijilat rows",
-            "These labels were not exact matches and were guessed:\n" + "\n".join(guesses),
-        )
-    if explicit_op is None:
-        confirm.require(
-            "Check the auditor's opinion",
-            f"The opinion could not be verified from the PDF text. The AI reading for {data.company_name} is "
-            f"'{data.auditor_opinion}'. Check it against the signed report.",
-        )
-    if use_cache:
-        save_cache(cache_file, data)
+    if reading is None:
+        raise messages.UserMessage(
+            "The reading service sent back an incomplete answer each time, so the app could not read the figures "
+            "in this report.\n\nWait a minute, then press 'Start filing' again.")
+    return reading[0], reading[1], False
 
+
+def _read_or_fall_back(pdf_path: str, explicit_op: str | None, saved, cache_file: str | None):
+    """
+    A fresh reading, saved with whether it passed the checks. The saved (unchecked) reading is kept instead
+    when the new one is no better, or when Gemini cannot be reached at all.
+    """
+    try:
+        data, guesses, checked = read_with_gemini(pdf_path, explicit_op)
+    except Exception as e:  # no internet, timeouts, busy service: an earlier reading is still worth filling in
+        if saved is None:
+            raise
+        print(f"[SAVED] Could not read the report again ({e}); using its earlier reading.")
+        return saved[0], saved[1]
+    if not checked and saved is not None and _doubt_count(saved[0], pdf_path) <= _doubt_count(data, pdf_path):
+        print("[SAVED] The new reading is no better than the earlier one; keeping the earlier reading.")
+        return saved[0], saved[1]
+    _save_quietly(cache_file, data, guesses, checked)
+    return data, guesses
+
+
+def extract_sijilat_data(pdf_path: str, use_cache: bool = True) -> SijilatSubmission:
+    """
+    Reads the report's figures (Gemini), retrying with the reason when they do not add up. It never stops
+    because of a doubtful figure: what is still doubtful after the retries goes on the review checklist.
+    A saved reading is reused without Gemini only if it passed every check; one that did not is read again.
+    """
+    explicit_op = detect_explicit_opinion(pdf_path)
+    cache_file = _cache_file(pdf_path) if use_cache else None
+    saved = _load_saved(pdf_path, cache_file)
+    if saved is not None and saved[2]:
+        data, guesses = saved[0], saved[1]
+        print(f"[SAVED] Using this report's earlier checked reading: {data.company_name} (CR: {data.cr_number})")
+    else:
+        if saved is not None:
+            print("[SAVED] The earlier reading of this report did not pass the checks; reading it again.")
+        data, guesses = _read_or_fall_back(pdf_path, explicit_op, saved, cache_file)
+
+    if explicit_op is not None:
+        data.auditor_opinion = explicit_op
+    _list_for_review(data, guesses, explicit_op, pdf_path)
     print(f"[EXTRACTED] {data.company_name} | CR: {data.cr_number} | Year: {data.financial_year} | Opinion: {data.auditor_opinion}")
     return data
 
