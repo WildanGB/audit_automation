@@ -31,7 +31,9 @@ a = Analysis(
     # Large libraries that happen to be installed on the build PC but are never used by the app; leaving them
     # out keeps the download small (the v2.1 build was about 400 MB because torch was swept in)
     excludes=['torch', 'torchvision', 'torchaudio', 'tensorflow', 'scipy', 'sklearn', 'onnxruntime',
-              'matplotlib', 'IPython', 'notebook', 'streamlit'],
+              'matplotlib', 'IPython', 'notebook', 'streamlit',
+              # pulled in through optional imports only (checked: importing every app module loads none of them)
+              'pandas', 'pyarrow', 'sqlalchemy', 'zmq', 'numpy', 'jedi'],
     noarchive=False,
     optimize=0,
 )
