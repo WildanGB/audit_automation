@@ -8,6 +8,7 @@ code, or web-page selectors.
 import errno
 
 import appdirs_local
+import context
 
 _current = "starting"
 _listeners: list = []
@@ -18,14 +19,22 @@ SIGNED_IN_BUTTON = "I've signed in"
 
 
 def add_listener(callback) -> None:
-    """callback(description) is called on every step (the window uses it to show progress)."""
+    """
+    callback(description) is called on every step (the window uses it to show progress). It runs on the thread
+    that recorded the step; context.current_tag() there tells which report (None in single-file mode).
+    """
     _listeners.append(callback)
 
 
 def step(description: str) -> None:
-    """Records what the app is doing now, e.g. 'filling the balance sheet', for error messages and progress."""
+    """
+    Records what the app is doing now, e.g. 'filling the balance sheet', for error messages and progress.
+    Inside a report's binding (context.job, used by the batch) the step is kept for that report only, so a
+    report being read in the background never changes the step named for the report being filed.
+    """
     global _current
-    _current = description
+    if not context.set_step(description):
+        _current = description
     print(f"\n--- {description[0].upper()}{description[1:]} ---")
     for callback in list(_listeners):
         try:
@@ -35,7 +44,9 @@ def step(description: str) -> None:
 
 
 def current_step() -> str:
-    return _current
+    """The step of the report bound to this thread, else the single-file (global) step."""
+    bound = context.current_step()
+    return bound if bound is not None else _current
 
 
 RETRY = "Then press 'Start filing' again. The app carries on from the page Sijilat is showing."
@@ -131,8 +142,9 @@ def explain(error: BaseException) -> tuple[str, str]:
     text = str(error)
     low = text.lower()
     name = type(error).__name__
-    doing = current_step()
     errors = _chain(error)
+    # The step the error happened in (it may have left its report's binding already), else this thread's step
+    doing = context.error_step(error) or current_step()
 
     if name == "UserMessage":  # already written for people
         return ("Cannot continue", text)

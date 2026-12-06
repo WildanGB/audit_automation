@@ -2,6 +2,9 @@ import os
 import re
 import sys
 import difflib
+import datetime as dt
+from dataclasses import dataclass
+from typing import Callable
 from playwright.sync_api import Page, Browser, Error as PlaywrightError
 from sem_map import extract_sijilat_data, SijilatSubmission, get_ready_upload_pdf
 from postpone_letter import PostponeLetter
@@ -465,11 +468,31 @@ def _too_big_to_attach(doc_type: str, path: str) -> str:
             f"The file that is too large:\n{path}")
 
 
-def upload_annual_report_pdf(page: Page, pdf_path: str, doc_type: str = "Annual Report"):
+def _pdf_names(text: str) -> list[str]:
+    """File names ending in .pdf in a line of Sijilat's documents table (to compare with the report's own file)."""
+    return [n.strip().lower() for n in re.findall(r"[^\\/:*?\"<>|\r\n\t]+?\.pdf\b", text, re.IGNORECASE)]
+
+
+def _note_attached_file(row_text: str, doc_type: str, expected: list[str]):
+    """
+    A document attached earlier (an earlier run, or by hand) is kept. If its name shows on the page and is not
+    this report's file, the checklist says so plainly, because a batch must never leave another report's file.
+    """
+    shown = _pdf_names(row_text)
+    wanted = {os.path.basename(p).lower() for p in expected if p}
+    if shown and not any(name in entry for name in wanted for entry in shown):
+        review.add(review.UPLOAD, f"The '{doc_type}' document already attached on Sijilat is named '{shown[0]}', but "
+                                  f"this report's file is '{os.path.basename(expected[0])}'. Open the attached "
+                                  "document: if it is not this report, delete it and attach the right file.")
+
+
+def upload_annual_report_pdf(page: Page, pdf_path: str, doc_type: str = "Annual Report") -> str | None:
     """
     Automates Step 3 (Upload Documents).
     Scopes to '.modal-content' (not '.modal-body') so the modal footer's UPLOAD button is visible.
     doc_type is the Document Type option to pick ('Annual Report' or 'Postpone Letter').
+    Attaches exactly pdf_path (or its compressed copy). Returns the SHA-256 of the file attached, or None when a
+    document was already attached and nothing new was attached.
     """
     doc_type_low = doc_type.lower()
     doc_type_pattern = re.compile(re.escape(doc_type), re.IGNORECASE)
@@ -486,9 +509,10 @@ def upload_annual_report_pdf(page: Page, pdf_path: str, doc_type: str = "Annual 
         print(f"[UPLOAD] A '{doc_type}' document is already attached; not attaching it again.")
         review.add(review.UPLOAD, f"A '{doc_type}' document was already attached, so the app did not attach "
                                   "it again. Open it on the review page and check it is this report.")
+        _note_attached_file(" ".join(already.all_inner_texts()), doc_type, [pdf_path, upload_ready_path])
         click_btn(page, "SAVE AND CONTINUE")
         page.get_by_text("Review Application", exact=False).wait_for(state="visible", timeout=15000)
-        return
+        return None
 
     # 1. Open the Attach Document modal
     attach_btn = page.locator("button, input[type='button'], a").filter(
@@ -533,10 +557,10 @@ def upload_annual_report_pdf(page: Page, pdf_path: str, doc_type: str = "Annual 
     if file_input.count() == 0:
         file_input = page.locator("input[type='file']").last
 
+    uploaded_sha256 = runlog.file_sha256(upload_ready_path)
     run = runlog.current()
     if run:
-        run.event("upload", file=os.path.basename(upload_ready_path), sha256=runlog.file_sha256(upload_ready_path),
-                  name=doc_type)
+        run.event("upload", file=os.path.basename(upload_ready_path), sha256=uploaded_sha256, name=doc_type)
     if file_input.count() > 0:
         file_input.set_input_files(upload_ready_path)
     else:
@@ -576,6 +600,7 @@ def upload_annual_report_pdf(page: Page, pdf_path: str, doc_type: str = "Annual 
 
     click_btn(page, "SAVE AND CONTINUE")
     page.get_by_text("Review Application", exact=False).wait_for(state="visible", timeout=15000)
+    return uploaded_sha256
 
 def _select_detail(select_loc, value: str, what: str, fuzzy: bool = False):
     """Sets one Annual Report Details dropdown; if Sijilat has no such option, it goes on the checklist."""
@@ -596,9 +621,11 @@ def _reached(page: Page, wanted: str, page_name: str) -> bool:
     Waits after SAVE AND CONTINUE until Sijilat shows the next page (wanted). A loading moment in between does
     not count as accepted. A Sijilat popup means the page was refused: its own words are shown to the person.
     """
-    _wait_until(page, lambda: current_screen(page) == wanted or bool(_popup_message(page)), timeout_ms=20000)
+    _wait_until(page, lambda: current_screen(page) == wanted or bool(_popup_message(page)) or _signed_out(page),
+                timeout_ms=20000)
     if current_screen(page) == wanted:
         return True
+    raise_if_logged_out(page)  # a session that ended on SAVE AND CONTINUE is not a refused page
     popup = _popup_message(page)
     if popup:
         raise UserMessage(f"Sijilat did not accept the {page_name}. Sijilat's message:\n\n{popup}\n\n"
@@ -719,9 +746,11 @@ def _trusted_profit(data: SijilatSubmission, pdf_path: str) -> float:
 
 def _wait_for_upload_page(page: Page):
     """After the income statement's SAVE AND CONTINUE: wait for Upload Documents, or say why Sijilat refused."""
-    _wait_until(page, lambda: _on_upload_step(page) or bool(_popup_message(page)), timeout_ms=20000)
+    _wait_until(page, lambda: _on_upload_step(page) or bool(_popup_message(page)) or _signed_out(page),
+                timeout_ms=20000)
     if _on_upload_step(page):
         return
+    raise_if_logged_out(page)
     then = ("click SAVE AND CONTINUE there, then press 'Start filing' to let the app fill the rest.")
     popup_text = _popup_message(page)
     if popup_text:
@@ -733,14 +762,17 @@ def _wait_for_upload_page(page: Page):
                       "statement. Correct any field marked in red (see the list shown), " + then)
 
 
-def run_sijilat_draft(data: SijilatSubmission, pdf_path: str | None = None):
+def run_sijilat_draft(data: SijilatSubmission, pdf_path: str | None = None, hooks: "FilingHooks | None" = None):
     """
     Fills the Annual Report wizard up to Sijilat's review page (never clicks SUBMIT).
     Doubtful figures are filled in and put on the review checklist; it only stops when Sijilat itself
     will not move on, and then says what to do in the Sijilat window.
+    hooks None is single-file mode. A batch passes FilingHooks: it is told each page Sijilat accepts, and with
+    hooks.batch the app checks Sijilat's saved drafts first so it never makes a second draft for one report.
     """
     if pdf_path is None:
         pdf_path = pick_pdf_file()
+    progress = _Progress(hooks)
 
     print("\n--- Figures to enter ---")
     for item in data.balance_sheet_items:
@@ -759,11 +791,15 @@ def run_sijilat_draft(data: SijilatSubmission, pdf_path: str | None = None):
             ok_btn.first.click()
             page.wait_for_timeout(400)
 
-        first = WIZARD_STEPS.index(_resume_from(page, data))
-        resumed = first > WIZARD_STEPS.index("cr")  # an application opened earlier: keep figures typed by hand
+        if progress.batch:
+            start, new_application = _batch_start_annual(page, data, hooks)
+        else:
+            start, new_application = _resume_from(page, data), True
+        first = _SCREEN_ORDER.index(start)
+        resumed = first > _SCREEN_ORDER.index("cr")  # an application opened earlier: keep figures typed by hand
 
         def due(step: str) -> bool:
-            return WIZARD_STEPS.index(step) >= first
+            return _SCREEN_ORDER.index(step) >= first
 
         # Step 1: Select Service
         if due("start"):
@@ -805,6 +841,8 @@ def run_sijilat_draft(data: SijilatSubmission, pdf_path: str | None = None):
             click_btn(page, "SELECT COMMERCIAL REGISTRATION")
 
             page.get_by_text("Selected Commercial Registration", exact=False).wait_for(state="visible", timeout=15000)
+            if new_application:
+                progress.draft_started()
             click_btn(page, "SAVE AND CONTINUE")
 
         # Step 2b: Annual Report Details
@@ -812,6 +850,7 @@ def run_sijilat_draft(data: SijilatSubmission, pdf_path: str | None = None):
             messages.step("filling the Annual Report Details")
             selects = page.locator("select")
             selects.nth(0).wait_for(state="visible", timeout=15000)
+            progress.done("company")  # Sijilat moved on from the company page
 
             year_options = selects.nth(0).locator("option").evaluate_all("els => els.map(o => o.innerText.trim())")
             if data.financial_year not in year_options:
@@ -834,6 +873,7 @@ def run_sijilat_draft(data: SijilatSubmission, pdf_path: str | None = None):
                 raise UserMessage(
                     "Sijilat did not accept the Annual Report Details page.\n\nIn the Sijilat window, fill in any "
                     "field marked in red and click SAVE AND CONTINUE. " + messages.RETRY)
+            progress.done("details")
 
         # Step 2c: Financial Position Statement
         if due("bs"):
@@ -851,6 +891,7 @@ def run_sijilat_draft(data: SijilatSubmission, pdf_path: str | None = None):
             click_btn(page, "SAVE AND CONTINUE")
             if not _reached(page, "pnl", "balance sheet"):
                 raise UserMessage(BS_REFUSED)
+            progress.done("bs")
 
         # Step 2d: Income Statement
         if due("pnl"):
@@ -859,12 +900,20 @@ def run_sijilat_draft(data: SijilatSubmission, pdf_path: str | None = None):
             check_site_net_result(page, _trusted_profit(data, pdf_path))
             click_btn(page, "SAVE AND CONTINUE")
             _wait_for_upload_page(page)
+            progress.done("pnl")
 
         # Step 3: Attach, upload, and advance to Review Application
-        messages.step("uploading the audit report")
-        upload_annual_report_pdf(page, pdf_path)
+        if due("upload"):
+            messages.step("uploading the audit report")
+            if progress.active:  # a batch holds many files: attach only to this report's own application
+                confirm_upload_target(page, data.cr_number, data.company_name, data.financial_year)
+            uploaded = upload_annual_report_pdf(page, pdf_path)
+            if uploaded:
+                progress.uploaded(uploaded)
+            progress.done("upload")
 
         save_review_evidence(page)
+        progress.done("review")
         print("\n[DONE - READY FOR FINAL REVIEW]")
         print("All figures and the Annual Report PDF have been entered.")
         print("Review the summary on Sijilat and click SUBMIT when ready.")
@@ -932,10 +981,17 @@ def get_sijilat_page(browser: Browser) -> Page:
     return page
 
 
-def raise_if_logged_out(page: Page):
+def _signed_out(page: Page) -> bool:
     """Sijilat shows LOGIN / E-KEY 2.0 LOGIN buttons only when the session has expired."""
-    login_btns = page.locator("button, a").filter(has_text=_LOGIN_BTN_RE).locator("visible=true")
-    if login_btns.count() > 0:
+    try:
+        return page.locator("button, a").filter(has_text=_LOGIN_BTN_RE).locator("visible=true").count() > 0
+    except Exception:  # noqa: BLE001 - a page that is still loading is not a sign-out
+        return False
+
+
+def raise_if_logged_out(page: Page):
+    """Raises the 'logged out' error (which pauses a batch) when Sijilat shows its sign-in page."""
+    if _signed_out(page):
         raise RuntimeError(
             f"Sijilat is logged out in the automation {browsers.selected} window (the session has expired).\n"
             "Log in again with eKey in that window, then click 'Start filing' again."
@@ -1222,8 +1278,12 @@ def _launch_annual_report_service(page: Page):
     page.wait_for_url("**/annual-report/index.aspx**", timeout=20000)
 
 
-def run_sijilat_postpone(data: PostponeLetter, pdf_path: str):
-    """Files a Postpone/Extension letter up to the Review and Submit screen (never clicks SUBMIT)."""
+def run_sijilat_postpone(data: PostponeLetter, pdf_path: str, hooks: "FilingHooks | None" = None):
+    """
+    Files a Postpone/Extension letter up to the Review and Submit screen (never clicks SUBMIT).
+    hooks: as for run_sijilat_draft (None is single-file mode).
+    """
+    progress = _Progress(hooks)
     print("\n--- Postpone Letter Summary ---")
     print(f"  Company : {data.company_name}")
     print(f"  CR      : {data.cr_full}  (searching Sijilat for {data.cr_number})")
@@ -1242,142 +1302,879 @@ def run_sijilat_postpone(data: PostponeLetter, pdf_path: str):
             ok_btn.first.click()
             page.wait_for_timeout(400)
 
+        # Where to start: "new" (Step 1), "step2" (company and details), "upload" or "review"
+        if progress.batch:
+            start, new_application = _batch_start_postpone(page, data, hooks)
+        else:
+            start, new_application = ("step2" if _on_postpone_step2(page) else "new"), True
+
         # Step 1: Select Service. Anything other than Step 1/Step 2 of this wizard (e.g. the previous
         # letter's review screen) starts a fresh application, so one company's draft is never reused for another.
-        on_step2 = _on_postpone_step2(page)
-        if not on_step2:
-            if not _on_postpone_step1(page):
-                _launch_annual_report_service(page)
+        if start == "new":
+            _postpone_choose_service(page)
 
-            messages.step("choosing the 'Annual Report Postpone Letter' service")
-            _select_postpone_service(page)
-
-            # Click SAVE AND CONTINUE and verify Step 1 actually transitions
-            for _ in range(3):
-                if _visible_save_continue(page).count() == 0:
-                    break  # already left Step 1
-                click_btn(page, "SAVE AND CONTINUE")
-                if _wait_until(page, lambda: not _on_postpone_step1(page), timeout_ms=5000):
-                    break
-            if not _wait_until(page, lambda: _on_postpone_step2(page), timeout_ms=15000):
-                print(f"[DETAIL] CR search page did not open; URL={page.url}")
-                raise UserMessage("After choosing 'Annual Report Postpone Letter', Sijilat did not open the company "
-                                  "search page.\n\nLook at the Sijilat window: if a message is showing, close it. "
-                                  + messages.RETRY)
-
-        # Step 2a: Search & Select CR
-        messages.step("selecting the company (CR)")
-        cr_input = find_visible_cr_input(page)
-        cr_input.fill(data.cr_number)
-        click_btn(page, "SEARCH")
-
-        any_cr_row = page.locator("table tr", has_text=cr_pattern(data.cr_number)).first
-        try:
-            any_cr_row.wait_for(state="visible", timeout=15000)
-        except Exception:
-            raise UserMessage(
-                f"Sijilat did not find CR {data.cr_number} (read from the letter) among the companies on this eKey "
-                "account.\n\nCheck the CR number in the letter, and that this company is linked to your Sijilat account."
-            )
-        exact_row = page.locator("table tr", has_text=data.cr_full).first
-        cr_row = exact_row if exact_row.count() > 0 and exact_row.is_visible() else any_cr_row
-        print(f"Selecting row: {' | '.join(cr_row.inner_text().split())}")
-        check_company(cr_row.inner_text(), data.company_name, data.cr_full)
-
-        cr_row.locator("td").first.click()
-        page.wait_for_timeout(500)
-        row_radio = cr_row.locator("input[type='radio'], input[type='checkbox']")
-        if row_radio.count() > 0 and not row_radio.first.is_checked():
-            row_radio.first.click(force=True)
-            page.wait_for_timeout(500)
-
-        # The annual-report flow needs a 'SELECT COMMERCIAL REGISTRATION' click; do it here too if the button exists
-        select_cr_btn = page.locator("button, input[type='submit'], input[type='button'], a").filter(
-            has_text=re.compile(r"SELECT COMMERCIAL REGISTRATION", re.IGNORECASE)
-        ).locator("visible=true")
-        if _wait_until(page, lambda: select_cr_btn.count() > 0, timeout_ms=6000):
-            select_cr_btn.first.click()
-            page.get_by_text("Selected Commercial Registration", exact=False).locator("visible=true").first.wait_for(
-                state="visible", timeout=15000
-            )
-        # Selecting a CR makes Sijilat load its year end and reset the Year dropdown; let that finish first
-        fye_loaded = page.get_by_placeholder(re.compile(r"Financial Year End", re.IGNORECASE)).locator("visible=true")
-        _wait_until(page, lambda: fye_loaded.count() > 0 and fye_loaded.first.input_value().strip() != "", timeout_ms=6000)
-        page.wait_for_timeout(1000)
-
-        # Step 2b: Multinational Enterprise + Annual Report Details
-        messages.step("filling the Annual Report Details")
-        _set_multinational_answer(page, PART_OF_MULTINATIONAL)
-
-        year_select = _find_select_with_option(page, re.compile(r"^\s*20\d{2}\s*$"))
-        if year_select is None:
-            raise UserMessage("The app could not find the Year list on Sijilat's Annual Report Details page.\n\n" + messages.RETRY)
-        year_options = year_select.locator("option").evaluate_all("els => els.map(o => o.innerText.trim())")
-        if data.financial_year not in year_options:
-            raise UserMessage(
-                f"Sijilat does not offer the year {data.financial_year} for CR {data.cr_number}.\n\n"
-                "The annual report or a postpone letter for that year may already have been submitted. Years Sijilat "
-                f"offers: {', '.join(o for o in year_options if o[:2] == '20') or 'none'}."
-            )
-        select_option_fuzzy(year_select, data.financial_year)
-        page.wait_for_timeout(800)
-        print(f"Year -> {_selected_text(year_select)}")
-
-        firm_select = _find_select_with_option(page, re.compile(r"TRUST\s+CIRCLE", re.IGNORECASE))
-        if firm_select is None:
-            review.add(review.DETAILS, f"Audit firm: '{AUDIT_FIRM_NAME}' was not in Sijilat's list. Choose it by hand.")
-        elif _select_detail(firm_select, AUDIT_FIRM_NAME, "Audit firm", fuzzy=True):  # a doubt goes on the checklist
-            page.wait_for_timeout(800)
-            print(f"Audit firm -> {_selected_text(firm_select)}")
-
-        # Sijilat sets the Year itself when a CR is selected, so make sure our choice is still there
-        for _ in range(3):
-            if _selected_text(year_select) == data.financial_year:
-                break
-            print(f"[WARN] Year dropdown changed to '{_selected_text(year_select)}'; setting {data.financial_year} again.")
-            select_option_fuzzy(year_select, data.financial_year)
-            page.wait_for_timeout(1000)
-        if _selected_text(year_select) != data.financial_year:
-            review.add(review.DETAILS, f"Year: Sijilat kept changing it to '{_selected_text(year_select)}'. "
-                                      f"It should be {data.financial_year}.")
-
-        # Cross-check Sijilat's own (read-only) Financial Year End against the letter
-        fye_box = page.get_by_placeholder(re.compile(r"Financial Year End", re.IGNORECASE)).locator("visible=true")
-        if fye_box.count() > 0:
-            site_fye = fye_box.first.input_value().strip()
-            if site_fye:
-                print(f"Financial Year End on Sijilat -> {site_fye}")
-                if data.financial_year_end and re.sub(r"\D", "", site_fye)[:4] != re.sub(r"\D", "", data.financial_year_end):
-                    review.add(review.DETAILS, f"Sijilat's financial year end ({site_fye}) differs from the letter "
-                                              f"({data.financial_year_end}). Confirm the year.")
-
-        leftovers = _unfilled_fields(page)
-        for field in leftovers:
-            review.add(review.DETAILS, f"A field was left empty: {field}. Fill it in by hand.")
-
-        click_btn(page, "SAVE AND CONTINUE")
-        _wait_until(page, lambda: _on_upload_step(page) or bool(_popup_message(page)), timeout_ms=20000)
-        popup_text = _popup_message(page)
-        if popup_text and not _on_upload_step(page):
-            raise UserMessage(
-                f"Sijilat did not accept the postpone request for CR {data.cr_full}, year {data.financial_year}. "
-                f"Sijilat's message:\n\n{popup_text}"
-            )
-        if not _on_upload_step(page):
-            print(f"[DETAIL] Messages on page: {_visible_validation_messages(page) or 'none'}; empty: {leftovers or 'none'}")
-            raise UserMessage(
-                "Sijilat did not accept the Annual Report Details page.\n\nIn the Sijilat window, fill in any field "
-                "marked in red and click SAVE AND CONTINUE. " + messages.RETRY
-            )
+        if start in ("new", "step2"):
+            _postpone_company_and_details(page, data, progress, new_application)
 
         # Step 3: Attach the letter as 'Postpone Letter', upload, and advance to Review and Submit
-        messages.step("uploading the letter")
-        upload_annual_report_pdf(page, pdf_path, doc_type=POSTPONE_DOC_TYPE)
+        if start != "review":
+            messages.step("uploading the letter")
+            if progress.active:  # a batch holds many files: attach only to this letter's own application
+                confirm_upload_target(page, data.cr_number, data.company_name, data.financial_year)
+            uploaded = upload_annual_report_pdf(page, pdf_path, doc_type=POSTPONE_DOC_TYPE)
+            if uploaded:
+                progress.uploaded(uploaded)
+            progress.done("upload")
 
         save_review_evidence(page)
+        progress.done("review")
         print("\n[DONE - READY FOR FINAL REVIEW]")
         print(f"{data.letter_type} letter for {data.company_name} (CR {data.cr_full}, year {data.financial_year}) is uploaded.")
         print("Review the summary on Sijilat and click SUBMIT when ready.")
+
+
+def _postpone_choose_service(page: Page):
+    """Step 1 of the postpone wizard: open the service, tick 'Annual Report Postpone Letter', move to Step 2."""
+    if not _on_postpone_step1(page):
+        _launch_annual_report_service(page)
+
+    messages.step("choosing the 'Annual Report Postpone Letter' service")
+    _select_postpone_service(page)
+
+    # Click SAVE AND CONTINUE and verify Step 1 actually transitions
+    for _ in range(3):
+        if _visible_save_continue(page).count() == 0:
+            break  # already left Step 1
+        click_btn(page, "SAVE AND CONTINUE")
+        if _wait_until(page, lambda: not _on_postpone_step1(page), timeout_ms=5000):
+            break
+    if not _wait_until(page, lambda: _on_postpone_step2(page), timeout_ms=15000):
+        print(f"[DETAIL] CR search page did not open; URL={page.url}")
+        raise UserMessage("After choosing 'Annual Report Postpone Letter', Sijilat did not open the company "
+                          "search page.\n\nLook at the Sijilat window: if a message is showing, close it. "
+                          + messages.RETRY)
+
+
+def _postpone_company_and_details(page: Page, data: PostponeLetter, progress: "_Progress", new_application: bool):
+    """Step 2 of the postpone wizard: the company (CR), Multinational Enterprise and Year/Audit firm, one page."""
+    # Step 2a: Search & Select CR
+    messages.step("selecting the company (CR)")
+    cr_input = find_visible_cr_input(page)
+    cr_input.fill(data.cr_number)
+    click_btn(page, "SEARCH")
+
+    any_cr_row = page.locator("table tr", has_text=cr_pattern(data.cr_number)).first
+    try:
+        any_cr_row.wait_for(state="visible", timeout=15000)
+    except Exception:
+        raise UserMessage(
+            f"Sijilat did not find CR {data.cr_number} (read from the letter) among the companies on this eKey "
+            "account.\n\nCheck the CR number in the letter, and that this company is linked to your Sijilat account."
+        )
+    exact_row = page.locator("table tr", has_text=data.cr_full).first
+    cr_row = exact_row if exact_row.count() > 0 and exact_row.is_visible() else any_cr_row
+    print(f"Selecting row: {' | '.join(cr_row.inner_text().split())}")
+    check_company(cr_row.inner_text(), data.company_name, data.cr_full)
+
+    cr_row.locator("td").first.click()
+    page.wait_for_timeout(500)
+    row_radio = cr_row.locator("input[type='radio'], input[type='checkbox']")
+    if row_radio.count() > 0 and not row_radio.first.is_checked():
+        row_radio.first.click(force=True)
+        page.wait_for_timeout(500)
+
+    # The annual-report flow needs a 'SELECT COMMERCIAL REGISTRATION' click; do it here too if the button exists
+    select_cr_btn = page.locator("button, input[type='submit'], input[type='button'], a").filter(
+        has_text=re.compile(r"SELECT COMMERCIAL REGISTRATION", re.IGNORECASE)
+    ).locator("visible=true")
+    if _wait_until(page, lambda: select_cr_btn.count() > 0, timeout_ms=6000):
+        select_cr_btn.first.click()
+        page.get_by_text("Selected Commercial Registration", exact=False).locator("visible=true").first.wait_for(
+            state="visible", timeout=15000
+        )
+    if new_application:
+        progress.draft_started()
+    # Selecting a CR makes Sijilat load its year end and reset the Year dropdown; let that finish first
+    fye_loaded = page.get_by_placeholder(re.compile(r"Financial Year End", re.IGNORECASE)).locator("visible=true")
+    _wait_until(page, lambda: fye_loaded.count() > 0 and fye_loaded.first.input_value().strip() != "", timeout_ms=6000)
+    page.wait_for_timeout(1000)
+
+    # Step 2b: Multinational Enterprise + Annual Report Details
+    messages.step("filling the Annual Report Details")
+    _set_multinational_answer(page, PART_OF_MULTINATIONAL)
+
+    year_select = _find_select_with_option(page, re.compile(r"^\s*20\d{2}\s*$"))
+    if year_select is None:
+        raise UserMessage("The app could not find the Year list on Sijilat's Annual Report Details page.\n\n" + messages.RETRY)
+    year_options = year_select.locator("option").evaluate_all("els => els.map(o => o.innerText.trim())")
+    if data.financial_year not in year_options:
+        raise UserMessage(
+            f"Sijilat does not offer the year {data.financial_year} for CR {data.cr_number}.\n\n"
+            "The annual report or a postpone letter for that year may already have been submitted. Years Sijilat "
+            f"offers: {', '.join(o for o in year_options if o[:2] == '20') or 'none'}."
+        )
+    select_option_fuzzy(year_select, data.financial_year)
+    page.wait_for_timeout(800)
+    print(f"Year -> {_selected_text(year_select)}")
+
+    firm_select = _find_select_with_option(page, re.compile(r"TRUST\s+CIRCLE", re.IGNORECASE))
+    if firm_select is None:
+        review.add(review.DETAILS, f"Audit firm: '{AUDIT_FIRM_NAME}' was not in Sijilat's list. Choose it by hand.")
+    elif _select_detail(firm_select, AUDIT_FIRM_NAME, "Audit firm", fuzzy=True):  # a doubt goes on the checklist
+        page.wait_for_timeout(800)
+        print(f"Audit firm -> {_selected_text(firm_select)}")
+
+    # Sijilat sets the Year itself when a CR is selected, so make sure our choice is still there
+    for _ in range(3):
+        if _selected_text(year_select) == data.financial_year:
+            break
+        print(f"[WARN] Year dropdown changed to '{_selected_text(year_select)}'; setting {data.financial_year} again.")
+        select_option_fuzzy(year_select, data.financial_year)
+        page.wait_for_timeout(1000)
+    if _selected_text(year_select) != data.financial_year:
+        review.add(review.DETAILS, f"Year: Sijilat kept changing it to '{_selected_text(year_select)}'. "
+                                  f"It should be {data.financial_year}.")
+
+    # Cross-check Sijilat's own (read-only) Financial Year End against the letter
+    fye_box = page.get_by_placeholder(re.compile(r"Financial Year End", re.IGNORECASE)).locator("visible=true")
+    if fye_box.count() > 0:
+        site_fye = fye_box.first.input_value().strip()
+        if site_fye:
+            print(f"Financial Year End on Sijilat -> {site_fye}")
+            if data.financial_year_end and re.sub(r"\D", "", site_fye)[:4] != re.sub(r"\D", "", data.financial_year_end):
+                review.add(review.DETAILS, f"Sijilat's financial year end ({site_fye}) differs from the letter "
+                                          f"({data.financial_year_end}). Confirm the year.")
+
+    leftovers = _unfilled_fields(page)
+    for field_name in leftovers:
+        review.add(review.DETAILS, f"A field was left empty: {field_name}. Fill it in by hand.")
+
+    click_btn(page, "SAVE AND CONTINUE")
+    _wait_until(page, lambda: _on_upload_step(page) or bool(_popup_message(page)) or _signed_out(page),
+                timeout_ms=20000)
+    if not _on_upload_step(page):
+        raise_if_logged_out(page)
+    popup_text = _popup_message(page)
+    if popup_text and not _on_upload_step(page):
+        raise UserMessage(
+            f"Sijilat did not accept the postpone request for CR {data.cr_full}, year {data.financial_year}. "
+            f"Sijilat's message:\n\n{popup_text}"
+        )
+    if not _on_upload_step(page):
+        print(f"[DETAIL] Messages on page: {_visible_validation_messages(page) or 'none'}; empty: {leftovers or 'none'}")
+        raise UserMessage(
+            "Sijilat did not accept the Annual Report Details page.\n\nIn the Sijilat window, fill in any field "
+            "marked in red and click SAVE AND CONTINUE. " + messages.RETRY
+        )
+    progress.done("company")
+    progress.done("details")
+
+
+# ----------------------------------------------------------------------------------------------
+# Batch filing: Sijilat's saved drafts, and the hooks a batch uses to follow each report's progress
+#   Sijilat keeps every unfinished application as a draft on its Annual Report page (CR No. | Submission Date |
+#   Financial Year | Commercial Name | Application Status | Action). Unfinished ones read 'Fill in'; the CR No.
+#   is a link that opens the draft. A batch files every report as a draft and a person submits them later.
+# ----------------------------------------------------------------------------------------------
+BATCH_STEPS = ("company", "details", "bs", "pnl", "upload", "review")
+_FIGURE_STEPS = ("details", "bs", "pnl")  # wizard pages a resumed draft may need to go back to
+_SCREEN_ORDER = WIZARD_STEPS + ("review",)
+_STEP_PAGE_NAMES = {"details": review.DETAILS, "bs": review.BALANCE_SHEET, "pnl": review.INCOME}
+_FILL_IN_RE = re.compile(r"^\s*fill[\s-]*in\s*$", re.IGNORECASE)
+_LABELLED_CR_RE = re.compile(r"\bCR\s*(?:No\.?|Number)?\s*[:#.]?\s*(\d{3,8})(?:-\d+)?", re.IGNORECASE)
+_BACK_BTN_RE = re.compile(r"^\s*(BACK|PREVIOUS)\s*$", re.IGNORECASE)
+_drafts_page_saved: set[str] = set()  # run ids whose drafts page HTML is already in the evidence folder
+
+
+@dataclass
+class FilingHooks:
+    """
+    How a batch follows one report's filing. Every callback is optional; a failing callback is logged and never
+    stops the filing (a Stop still does).
+    """
+    step_done: Callable[[str], None] = lambda step: None  # "company","details","bs","pnl","upload","review"
+    draft_started: Callable[[], None] = lambda: None  # once the CR has been selected in a NEW application
+    continue_own_draft: bool = False  # this batch created this report's draft earlier and may continue it
+    steps_done: tuple[str, ...] = ()  # steps already finished in an earlier attempt of this report
+    batch: bool = False  # batch rules: never create a second draft for the same CR + year
+    uploaded: Callable[[str], None] = lambda sha256: None  # SHA-256 of the file attached on Upload Documents
+    draft_seq: str = ""  # Sijilat's id (anulSeq) of this report's own draft, when an earlier attempt opened it
+    draft_opened: Callable[[str], None] = lambda seq: None  # the id of the draft opened as this report's own
+
+
+class _Progress:
+    """Passes progress to the hooks, once per step; does nothing in single-file mode (no hooks)."""
+
+    def __init__(self, hooks: FilingHooks | None):
+        self.hooks = hooks
+        self.active = hooks is not None
+        self.batch = bool(hooks and hooks.batch)
+        self._reported = set(hooks.steps_done) if hooks else set()
+
+    def _call(self, fn, *args):
+        try:
+            fn(*args)
+        except Exception as e:  # noqa: BLE001 - keeping the batch's notes must never stop a filing
+            print(f"[DETAIL] Batch progress note failed: {e}")
+
+    def done(self, step: str):
+        if self.active and step not in self._reported:
+            self._reported.add(step)
+            self._call(self.hooks.step_done, step)
+
+    def draft_started(self):
+        if self.active:
+            self._call(self.hooks.draft_started)
+
+    def uploaded(self, sha256: str):
+        if self.active:
+            self._call(self.hooks.uploaded, sha256)
+
+
+@dataclass
+class DraftRow:
+    """
+    One line of Sijilat's drafts table. row_index is its place in the list list_drafts returned. seq, app_type
+    and status_code come from the table's own (DataTables) row data when the page has it, else they are empty:
+    seq is Sijilat's id of the application (anulSeq), app_type 'A' (annual report) or 'P' (postpone letter),
+    which look the same in the visible table.
+    """
+    cr: str
+    date: str
+    year: str
+    name: str
+    status: str
+    row_index: int
+    seq: str = ""
+    app_type: str = ""
+    status_code: str = ""
+
+    @property
+    def is_fill_in(self) -> bool:
+        """'Fill in' (code 1610) is Sijilat's status for an application that was never submitted."""
+        if self.status_code:
+            return self.status_code == "1610"
+        return bool(_FILL_IN_RE.match(self.status))
+
+    def is_type(self, app_type: str) -> bool:
+        """False only when the row is known to be the other kind of application (annual report vs letter)."""
+        return not (self.app_type and app_type) or self.app_type.strip().upper() == app_type.upper()
+
+    def has_year(self, year: str) -> bool:
+        return bool(re.search(rf"(?<!\d){re.escape(year)}(?!\d)", self.year))
+
+    def when(self) -> dt.datetime | None:
+        return _draft_date(self.date)
+
+
+class DraftExists(UserMessage):
+    """Sijilat already holds a draft for this report that this batch did not make. The report needs a person."""
+
+
+class DraftsUnreadable(UserMessage):
+    """The drafts table could not be read. A batch then starts nothing rather than risk a second draft."""
+
+
+def _drafts_unreadable() -> DraftsUnreadable:
+    return DraftsUnreadable(
+        "The app could not read Sijilat's list of saved drafts (on Sijilat's Annual Report page), so it did not "
+        "start a new application: that could leave a second draft for the same report.\n\n"
+        "Check that the Sijilat window shows the Annual Report page with its list of applications, then press "
+        f"'{messages.START_BUTTON}' again.")
+
+
+def _draft_exists_text(cr: str, year: str, count: int) -> str:
+    if count == 1:
+        return (f"Sijilat already has a draft for CR {cr}, year {year}, that this batch did not make, so the app did "
+                "not start another one.\n\nFinish that draft by hand from Sijilat's Annual Report page (open it by "
+                f"its CR number), or delete it there and press '{messages.START_BUTTON}' to include this report.")
+    return (f"Sijilat already has {count} drafts for CR {cr}, year {year}, that this batch did not make, so the app "
+            "did not start another one.\n\nOn Sijilat's Annual Report page, keep one and delete the others (Action: "
+            "DELETE), then finish it by hand; or delete them all and press "
+            f"'{messages.START_BUTTON}' to include this report.")
+
+
+_DATE_DMY_RE = re.compile(r"(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})")
+_DATE_YMD_RE = re.compile(r"(\d{4})[/.-](\d{1,2})[/.-](\d{1,2})")
+_DATE_NAMED_RE = re.compile(r"(\d{1,2})[\s-]([A-Za-z]{3})[A-Za-z]*[\s,-]+(\d{4})")
+_TIME_RE = re.compile(r"(\d{1,2}):(\d{2})(?::(\d{2}))?\s*([AaPp][Mm])?")
+
+
+def _draft_date(text: str) -> dt.datetime | None:
+    """Sijilat's Submission Date (day first, as written in Bahrain), with its time when shown; None if unreadable."""
+    text = text or ""
+    try:
+        if m := _DATE_YMD_RE.search(text):
+            y, mo, d = (int(g) for g in m.groups())
+        elif m := _DATE_DMY_RE.search(text):
+            d, mo, y = (int(g) for g in m.groups())
+        elif m := _DATE_NAMED_RE.search(text):
+            d, y = int(m.group(1)), int(m.group(3))
+            mo = dt.datetime.strptime(m.group(2).title(), "%b").month
+        else:
+            return None
+        when = dt.datetime(y, mo, d)
+    except ValueError:
+        return None
+    if t := _TIME_RE.search(text[m.end():]):
+        hour, minute, second = int(t.group(1)), int(t.group(2)), int(t.group(3) or 0)
+        if t.group(4):
+            hour = hour % 12 + (12 if t.group(4).lower() == "pm" else 0)
+        if hour < 24 and minute < 60 and second < 60:
+            when = when.replace(hour=hour, minute=minute, second=second)
+    return when
+
+
+def most_recent(rows: list[DraftRow]) -> DraftRow:
+    """
+    The newest draft by its date; rows without a readable date count as oldest. Ties go to the higher Sijilat id
+    (a later application) when known, else keep table order.
+    """
+    return max(rows, key=lambda r: (r.when() or dt.datetime.min, int(r.seq) if r.seq.isdigit() else -1,
+                                    -r.row_index))
+
+
+# Finds the drafts table by its column headings, wherever on the page it is. With DataTables' scrolling the
+# headings sit in a separate table, so the rows are read from the table under them.
+_DRAFTS_TABLE_JS = r"""() => {
+  const norm = s => (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const tables = [...document.querySelectorAll('table')];
+  const found = [];
+  for (const t of tables) {
+    const heads = [...t.querySelectorAll('thead th, thead td')].map(th => norm(th.textContent));
+    const find = test => heads.findIndex(test);
+    const cols = {cr: find(h => /\bcr\b|commercial registration/.test(h)), date: find(h => /date/.test(h)),
+                  year: find(h => /year/.test(h) && !/\bend\b/.test(h)), name: find(h => /name/.test(h)),
+                  status: find(h => /status/.test(h))};
+    if (cols.cr < 0 || cols.year < 0 || cols.status < 0) continue;
+    let body = t;
+    const head = t.closest('.dataTables_scrollHead, .dt-scroll-head');
+    if (head && head.parentElement) {
+      const b = head.parentElement.querySelector('.dataTables_scrollBody table, .dt-scroll-body table');
+      if (b) body = b;
+    }
+    const visible = !!(body.offsetWidth || body.offsetHeight || body.getClientRects().length);
+    found.push({index: tables.indexOf(body), cols: cols, visible: visible,
+                best: heads.some(h => /application status/.test(h))});
+  }
+  return found.find(f => f.best) || found[0] || null;
+}"""
+
+# Rows of the page shown, as text (hidden responsive columns included); 'dom' is the row's place in tbody.
+# 'data' is the row's own DataTables data when the page has it (Sijilat's list does: anulSeq, anulAppTyp, fnYear,
+# status ...), which tells apart drafts that look the same and annual reports from postpone letters.
+_DRAFT_ROWS_JS = r"""(t, cols) => {
+  const need = Math.max(cols.cr, cols.year, cols.status);
+  let dt = null;
+  try {
+    const $ = window.jQuery, f = $ && $.fn && $.fn.dataTable;
+    if (f && typeof f.isDataTable === 'function') {
+      const el = f.isDataTable(t) ? t
+        : [...document.querySelectorAll('table[id^="tblAnnualReportList_"]')].find(x => f.isDataTable(x));
+      if (el) dt = $(el).DataTable();
+    }
+  } catch (e) { dt = null; }
+  const out = [];
+  [...t.querySelectorAll(':scope > tbody > tr')].forEach((tr, i) => {
+    if (tr.classList.contains('child')) return;
+    const cells = [...tr.children].map(td => (td.textContent || '').replace(/\s+/g, ' ').trim());
+    let data = null;
+    try {
+      const d = dt ? dt.row(tr).data() : null;
+      if (d && typeof d === 'object') {
+        data = {};
+        for (const k in d) if (d[k] == null || ['string', 'number', 'boolean'].includes(typeof d[k]))
+          data[k] = d[k] == null ? '' : String(d[k]);
+      }
+    } catch (e) { data = null; }
+    if (cells.length > need || (data && data.crNo)) out.push({dom: i, cells: cells, data: data});
+  });
+  return out;
+}"""
+
+_DT_DISABLED_JS = ("e => e.classList.contains('disabled') || e.getAttribute('aria-disabled') === 'true' "
+                   "|| e.hasAttribute('disabled')")
+
+
+class _DraftsTable:
+    """Sijilat's drafts table (a DataTables table: search box, 10 rows a page, Previous/Next)."""
+
+    def __init__(self, page: Page, table, cols: dict):
+        self.page = page
+        self.table = table
+        self.cols = cols
+        self.wrapper = table.locator(
+            "xpath=ancestor::*[contains(concat(' ', normalize-space(@class), ' '), ' dataTables_wrapper ') or "
+            "contains(concat(' ', normalize-space(@class), ' '), ' dt-container ')][1]")
+
+    def rows(self) -> list[dict]:
+        return self.table.evaluate(_DRAFT_ROWS_JS, self.cols)
+
+    def cell(self, cells: list[str], key: str) -> str:
+        idx = self.cols.get(key, -1)
+        return cells[idx] if 0 <= idx < len(cells) else ""
+
+    def signature(self) -> str:
+        try:
+            info = self.wrapper.locator(".dataTables_info, .dt-info").first.text_content(timeout=1000) \
+                if self.wrapper.count() else ""
+        except PlaywrightError:
+            info = ""
+        return repr((self.rows(), info))
+
+    def settle(self, timeout_ms: int = 12000):
+        """
+        Waits until the rows stop changing, so rows still loading are never taken for 'no drafts': a second of
+        quiet when rows show, three when the table is empty (an empty list looks the same as one still loading).
+        """
+        try:
+            self.page.wait_for_load_state("networkidle", timeout=5000)
+        except PlaywrightError:
+            pass  # a page that keeps a connection open never goes idle; the quiet period below still applies
+        busy = self.wrapper.locator(".dataTables_processing:visible, .dt-processing:visible")
+        last, quiet, waited = None, 0, 0
+        while waited <= timeout_ms:
+            now = self.signature()
+            loading = self.wrapper.count() > 0 and busy.count() > 0
+            quiet = quiet + 500 if (now == last and not loading) else 0
+            last = now
+            if quiet >= (1000 if self.rows() else 3000):
+                return
+            self.page.wait_for_timeout(500)
+            waited += 500
+
+    def _button(self, which: str):
+        if self.wrapper.count() == 0:
+            return None
+        btn = self.wrapper.locator(f".paginate_button.{which}, .dt-paging-button.{which}").first
+        if btn.count() == 0 or btn.evaluate(_DT_DISABLED_JS):
+            return None
+        link = btn.locator("a").first
+        return link if link.count() > 0 else btn
+
+    def _turn(self, which: str) -> bool:
+        """Clicks Next or Previous. False at the last/first page; an unchanged page cannot be read reliably."""
+        btn = self._button(which)
+        if btn is None:
+            return False
+        before = self.signature()
+        _press(btn)
+        if not _wait_until(self.page, lambda: self.signature() != before, timeout_ms=10000, step_ms=250):
+            print(f"[DETAIL] The drafts table did not change after '{which}'.")
+            raise _drafts_unreadable()
+        return True
+
+    def search(self, text: str) -> bool:
+        """Types into the table's own search box (DataTables filters as you type). False if there is none."""
+        if self.wrapper.count() == 0:
+            return False
+        box = self.wrapper.locator(".dataTables_filter input, .dt-search input, input[type='search']").first
+        if box.count() == 0:
+            return False
+        box.evaluate("""(e, v) => { e.value = v;
+            for (const t of ['input', 'keyup', 'search', 'change']) e.dispatchEvent(new Event(t, {bubbles: true})); }""",
+                     text)
+        _wait_until(self.page, lambda: all(text in " ".join(r["cells"]) for r in self.rows()),
+                    timeout_ms=10000, step_ms=250)
+        self.settle(timeout_ms=6000)
+        return True
+
+    def first_page(self):
+        for _ in range(200):
+            if not self._turn("previous"):
+                return
+
+    def walk(self):
+        """Yields the rows of every page, from the page shown now to the last."""
+        for _ in range(200):
+            yield self.rows()
+            if not self._turn("next"):
+                return
+
+
+def _press(locator):
+    """A real click when it can be seen; otherwise the element's own click (a table kept in a hidden panel)."""
+    if locator.is_visible():
+        locator.scroll_into_view_if_needed()
+        locator.click()
+    else:
+        locator.evaluate("e => e.click()")
+
+
+def _find_drafts_table(page: Page, timeout_ms: int = 15000) -> _DraftsTable | None:
+    """
+    Looks for the drafts table on the page. Its exact place on Sijilat's Annual Report page is not confirmed, so
+    if it is not showing, the service choices on Step 1 are tried (Status Enquiry, then Annual Report Submission).
+    """
+    found = {}
+
+    def look() -> bool:
+        info = page.evaluate(_DRAFTS_TABLE_JS)
+        if info:
+            found["info"] = info
+        return bool(info)
+
+    if not _wait_until(page, look, timeout_ms=timeout_ms):
+        for radio_id in ("#itemService-E", "#itemService-A"):
+            radio = page.locator(f"{radio_id}:visible")
+            if radio.count() == 0:
+                continue
+            radio.first.click(force=True)
+            if _wait_until(page, look, timeout_ms=6000):
+                break
+    if "info" not in found:
+        return None
+    return _DraftsTable(page, page.locator("table").nth(found["info"]["index"]), found["info"]["cols"])
+
+
+def _drafts_showing(page: Page) -> bool:
+    """True while Sijilat's drafts table is on screen (so the page is the drafts list, not an application)."""
+    try:
+        info = page.evaluate(_DRAFTS_TABLE_JS)
+    except PlaywrightError:
+        return False
+    return bool(info and info.get("visible"))
+
+
+def _save_drafts_page(page: Page):
+    """Keeps the drafts page's HTML once per run, so the table's real structure can be checked later."""
+    run = runlog.current()
+    if not run or run.run_id in _drafts_page_saved:
+        return
+    try:
+        path = os.path.join(run.evidence_dir(), "drafts_page.html")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(page.content())
+        run.event("evidence", path=path, sha256=runlog.file_sha256(path))
+        _drafts_page_saved.add(run.run_id)
+    except Exception as e:  # evidence must never stop a filing
+        print(f"[WARN] Could not save the drafts page: {e}")
+
+
+def list_drafts(page: Page, cr: str | None = None) -> list[DraftRow]:
+    """
+    Reads Sijilat's drafts table on the page shown (every page of it). With cr, the table's own search box
+    narrows it first and only rows for exactly that CR are returned. Raises DraftsUnreadable when the table
+    cannot be found or read: the caller must not guess.
+    """
+    table = _find_drafts_table(page)
+    _save_drafts_page(page)
+    if table is None:
+        print(f"[DETAIL] No table with CR / Financial Year / Application Status headings on {page.url.split('?')[0]}")
+        raise_if_logged_out(page)  # signed out: the batch pauses for sign-in rather than giving up on the report
+        raise _drafts_unreadable()
+    table.settle()
+    if not (cr and table.search(cr)):
+        table.first_page()
+
+    out: list[DraftRow] = []
+    for page_rows in table.walk():
+        for r in page_rows:
+            row = _row_from(table, r)
+            if cr and not cr_pattern(cr).search(row.cr):
+                continue
+            row.row_index = len(out)
+            out.append(row)
+    print(f"[DRAFTS] Sijilat lists {len(out)} application(s){f' for CR {cr}' if cr else ''}: "
+          f"{sum(1 for r in out if r.is_fill_in)} still 'Fill in'.")
+    return out
+
+
+def _row_from(table: _DraftsTable, r: dict) -> DraftRow:
+    """A DraftRow from one table row: the text of its cells, with Sijilat's own row data (id, type) when present."""
+    cells, d = r["cells"], r.get("data") or {}
+    name_key = next((k for k in d if re.fullmatch(r"cr[A-Z][a-z]nm", k)), "")
+
+    def text(cell_key: str, data_key: str) -> str:
+        return table.cell(cells, cell_key) or str(d.get(data_key) or "").strip()
+
+    return DraftRow(cr=text("cr", "crNo"), date=text("date", "smitDate"), year=text("year", "fnYear"),
+                    name=text("name", name_key), status=text("status", "cdNm"), row_index=0,
+                    seq=str(d.get("anulSeq") or "").strip(), app_type=str(d.get("anulAppTyp") or "").strip(),
+                    status_code=str(d.get("status") or "").strip())
+
+
+def _safe_screen(page: Page) -> str:
+    """current_screen, or 'start' while the page is in the middle of loading."""
+    try:
+        return current_screen(page)
+    except PlaywrightError:
+        return "start"
+
+
+def open_draft(page: Page, row: DraftRow) -> None:
+    """
+    Opens a draft by clicking its CR link in the drafts table, and waits until Sijilat shows the application
+    (often its Upload Documents page). A row with Sijilat's id (seq) is found by that id; without one, rows that
+    look identical cannot be told apart, so the first is used.
+    """
+    table = _find_drafts_table(page, timeout_ms=10000)
+    if table is None:
+        raise _drafts_unreadable()
+
+    def wanted(found: DraftRow) -> bool:
+        if row.seq:
+            return found.seq == row.seq and found.is_type(row.app_type)
+        return (found.cr, found.date, found.year, found.name, found.status) == key
+
+    key = (row.cr, row.date, row.year, row.name, row.status)
+    cr_digits = re.sub(r"\D", "", row.cr.split("-")[0]) or row.cr
+    if not table.search(cr_digits):
+        table.first_page()
+
+    target = None
+    for page_rows in table.walk():
+        for r in page_rows:
+            if wanted(_row_from(table, r)):
+                target = r["dom"]
+                break
+        if target is not None:
+            break
+    if target is None:
+        raise UserMessage(f"The app could not find the saved draft for CR {row.cr}, year {row.year} in Sijilat's "
+                          f"list any more. It may have been deleted or submitted.\n\n{messages.TRY_AGAIN}")
+
+    cell = table.table.locator(":scope > tbody > tr").nth(target).locator(":scope > td").nth(table.cols["cr"])
+    link = cell.locator("a").first
+    if link.count() == 0:
+        link = cell
+    link.evaluate("e => e.removeAttribute && e.removeAttribute('target')")  # open it in this same tab
+    print(f"[DRAFTS] Opening the saved draft for CR {row.cr}, year {row.year} ({row.date}).")
+    before = page.url
+    _press(link)
+
+    def application_open() -> bool:  # the drafts list has gone (or the address changed) and a wizard page shows
+        return (page.url != before or not _drafts_showing(page)) and _safe_screen(page) != "start"
+
+    if not _wait_until(page, application_open, timeout_ms=20000):
+        raise UserMessage(f"Sijilat did not open the saved draft for CR {row.cr}, year {row.year}.\n\n"
+                          "Look at the Sijilat window: if a message is showing, close it. " + messages.RETRY)
+    try:
+        page.wait_for_load_state("domcontentloaded", timeout=15000)
+    except PlaywrightError:
+        pass
+
+
+def _open_drafts_page(page: Page):
+    """Opens Sijilat's Annual Report page (where the drafts are listed) unless it is showing already."""
+    messages.step("checking Sijilat's saved drafts")
+    if page.locator("#itemService-A:visible").count() == 0:
+        _launch_annual_report_service(page)
+    raise_if_logged_out(page)
+
+
+def _open_own_draft(page: Page, cr: str, year: str, hooks: FilingHooks, app_type: str = "A") -> bool:
+    """
+    Checks Sijilat's saved drafts before anything new is started. Opens this report's own draft and returns True;
+    returns False when a new application should be started. A draft this batch did not make raises DraftExists.
+    app_type 'A' (annual report) or 'P' (postpone letter): drafts of the other kind are not this report's. Once the
+    report's own draft has been opened, its Sijilat id (hooks.draft_seq) is the only draft it continues.
+    """
+    _open_drafts_page(page)
+    rows = [r for r in list_drafts(page, cr) if r.is_fill_in and r.is_type(app_type)]
+    same_year = [r for r in rows if r.has_year(year)]
+    no_year = [r for r in rows if not re.search(r"\d", r.year)]
+
+    if same_year and not hooks.continue_own_draft:
+        raise DraftExists(_draft_exists_text(cr, year, len(same_year)))
+    own_seq = hooks.draft_seq if hooks.continue_own_draft else ""
+    known = bool(own_seq) and any(r.seq for r in rows)  # the list shows Sijilat's ids, so 'own' can be proven
+    extras = [r for r in same_year if r.seq != own_seq] if known else []
+    if known:
+        candidates = [r for r in rows if r.seq == own_seq]
+        no_year = [r for r in no_year if r.seq != own_seq]
+        if extras and not candidates:  # this report's own draft is gone; the ones left are not this batch's
+            raise DraftExists(_draft_exists_text(cr, year, len(extras)))
+    else:
+        candidates = same_year
+    if not candidates and no_year:
+        if hooks.continue_own_draft and not known and "details" not in hooks.steps_done:
+            candidates = no_year  # this batch's draft, stopped before Sijilat had its year
+        else:
+            review.add(review.NOTE, f"Sijilat also has {len(no_year)} saved draft(s) for CR {cr} with no financial "
+                                    "year filled in. If they are not needed, delete them on Sijilat's Annual Report "
+                                    "page (Action: DELETE).")
+    other_years = sorted({r.year for r in rows if re.search(r"\d", r.year) and not r.has_year(year)})
+    if other_years:  # e.g. an earlier draft made with the wrong financial year
+        review.add(review.NOTE, f"Sijilat also has saved draft(s) for CR {cr} for financial year "
+                                f"{', '.join(other_years)}. If one was meant for this {year} report, delete it on "
+                                "Sijilat's Annual Report page (Action: DELETE) so it is not submitted by mistake.")
+    if not candidates:
+        return False
+
+    chosen = most_recent(candidates)
+    if len(candidates) > 1:
+        review.add(review.NOTE, f"Sijilat has {len(candidates)} saved drafts for CR {cr}, year {year}. The app "
+                                f"continued the most recent one ({chosen.date or 'no date shown'}). Delete the other "
+                                f"{len(candidates) - 1} on Sijilat's Annual Report page (Action: DELETE), so only one "
+                                "is submitted.")
+    if extras:
+        review.add(review.NOTE, f"Sijilat also has {len(extras)} other saved draft(s) for CR {cr}, year {year}. The "
+                                f"app continued this report's own draft ({chosen.date or 'no date shown'}). Delete the "
+                                "others on Sijilat's Annual Report page (Action: DELETE), so only one is submitted.")
+    open_draft(page, chosen)
+    if chosen.seq:
+        try:
+            hooks.draft_opened(chosen.seq)
+        except Exception as e:  # noqa: BLE001 - keeping the batch's notes must never stop a filing
+            print(f"[DETAIL] Batch progress note failed: {e}")
+    return True
+
+
+def _press_back(page: Page) -> bool:
+    """One step back in the wizard: a Back/Previous button, else the progress bar's 'Annual Report Details' step."""
+    back = page.locator("button, a").filter(has_text=_BACK_BTN_RE).locator(_OUTSIDE_PROGRESS_BAR).locator("visible=true")
+    if back.count() > 0:
+        back.first.click()
+        return True
+    step = page.locator("ul.steps li.trigger-link", has_text=re.compile(r"Annual\s+Report\s+Details", re.IGNORECASE))
+    step = step.locator("visible=true")
+    if step.count() > 0:
+        step.first.click()
+        return True
+    return False
+
+
+def _step_back_to(page: Page, target: str) -> bool:
+    """Goes back through the wizard until Sijilat shows the target page or an earlier one. False if it cannot."""
+    for _ in range(6):
+        screen = _safe_screen(page)
+        if _SCREEN_ORDER.index(screen) <= _SCREEN_ORDER.index(target):
+            return True
+        if not _press_back(page):
+            return False
+        if not _wait_until(page, lambda: _safe_screen(page) != screen, timeout_ms=10000):
+            return False
+    return _SCREEN_ORDER.index(_safe_screen(page)) <= _SCREEN_ORDER.index(target)
+
+
+def _resume_own_draft(page: Page, steps_done: tuple[str, ...]) -> str:
+    """
+    The page to carry on from in this report's own draft. Sijilat often opens a draft at Upload Documents; if a
+    figure page was not finished, the app goes back to it, or lists it on the checklist when it cannot.
+    """
+    screen = _safe_screen(page)
+    if screen == "review":
+        return "review"  # Sijilat only shows Review once every page was accepted
+    target = next((s for s in _FIGURE_STEPS if s not in steps_done), None)
+    if target and _SCREEN_ORDER.index(screen) > _SCREEN_ORDER.index(target):
+        print(f"[RESUME] The draft opened at '{screen}', but '{target}' was not finished; going back.")
+        if _step_back_to(page, target):
+            screen = _safe_screen(page)
+        else:
+            review.add(_STEP_PAGE_NAMES[target],
+                       f"This draft's {_STEP_PAGE_NAMES[target]} page was not finished when the app last stopped, "
+                       "and the app could not go back to it. Open that page of the draft on Sijilat and check it.")
+    print(f"[RESUME] Continuing this report's own draft from: {screen}")
+    return screen
+
+
+def _details_year(page: Page) -> str:
+    """The year chosen on the Annual Report Details page, or '' when none is chosen yet."""
+    for sel in page.locator("select:visible").all():
+        if sel.evaluate("s => [...s.options].some(o => /^\\s*20\\d{2}\\s*$/.test(o.text))"):
+            text = _selected_text(sel)
+            return text if re.fullmatch(r"20\d{2}", text) else ""
+    return ""
+
+
+def _batch_start_annual(page: Page, data: SijilatSubmission, hooks: FilingHooks) -> tuple[str, bool]:
+    """
+    Batch mode: where to start this report, and whether that is a new application. Its own application still on
+    screen is continued only on the Details page showing this report's CR and year: the later pages show no year,
+    and another year's application of the same company looks the same there. Otherwise this report's own draft is
+    opened from Sijilat's saved drafts (checked before anything new is started).
+    """
+    screen = current_screen(page)
+    if (hooks.continue_own_draft and screen == "details" and not _drafts_showing(page)
+            and draft_matches(page, data.company_name, data.cr_number)
+            and _details_year(page) == data.financial_year):
+        print(f"[RESUME] This report's own application for CR {data.cr_number}, year {data.financial_year} is open "
+              "on Sijilat.")
+        return _resume_own_draft(page, hooks.steps_done), False
+    if _open_own_draft(page, data.cr_number, data.financial_year, hooks, app_type="A"):
+        return _resume_own_draft(page, hooks.steps_done), False
+    return "start", True
+
+
+def _letter_screen(page: Page) -> str:
+    if _on_review_page(page):
+        return "review"
+    if _on_upload_step(page):
+        return "upload"
+    if _on_postpone_step2(page):
+        return "step2"
+    return "new"
+
+
+def _resume_own_letter(page: Page, steps_done: tuple[str, ...]) -> str:
+    """As _resume_own_draft, for the postpone wizard (company and details are one page there)."""
+    screen = _letter_screen(page)
+    if screen == "upload" and "details" not in steps_done:
+        print("[RESUME] The letter's draft opened at Upload Documents, but its details were not finished; going back.")
+        if _press_back(page) and _wait_until(page, lambda: _on_postpone_step2(page), timeout_ms=10000):
+            return "step2"
+        review.add(review.DETAILS, "This draft's Annual Report Details page was not finished when the app last "
+                                   "stopped, and the app could not go back to it. Open that page of the draft on "
+                                   "Sijilat and check it.")
+    return screen
+
+
+def _batch_start_postpone(page: Page, data: PostponeLetter, hooks: FilingHooks) -> tuple[str, bool]:
+    """
+    Batch mode for a letter: as _batch_start_annual (only a details page showing this CR and year is trusted as
+    the letter's own). Returns ('new'|'step2'|'upload'|'review', new application).
+    """
+    screen = _letter_screen(page)
+    if (hooks.continue_own_draft and screen == "step2" and not _drafts_showing(page)
+            and cr_pattern(data.cr_number).search(page.locator("body").inner_text())
+            and _details_year(page) == data.financial_year):
+        print(f"[RESUME] This letter's own application for CR {data.cr_number}, year {data.financial_year} is open "
+              "on Sijilat.")
+        return _resume_own_letter(page, hooks.steps_done), False
+    if _open_own_draft(page, data.cr_number, data.financial_year, hooks, app_type="P"):
+        return _resume_own_letter(page, hooks.steps_done), False
+    return "new", True
+
+
+_LABELLED_YEAR_RE = re.compile(r"\bFinancial\s+Year\b(?!\s*End)\s*(?:No\.?)?\s*[:#.-]?\s*(20\d{2})\b", re.IGNORECASE)
+
+
+def confirm_upload_target(page: Page, cr: str, company: str, year: str = ""):
+    """
+    Before a file is attached: the application on screen must be this report's. A page that shows another CR, or
+    (with year) a labelled financial year other than this report's, is refused (nothing is attached). The company
+    name, when it differs, goes on the checklist as on the CR step.
+    """
+    text = page.locator("body").inner_text()
+    years = set(_LABELLED_YEAR_RE.findall(text))
+    if year and years and year not in years:
+        others = ", ".join(sorted(years))
+        print(f"[DETAIL] Upload page shows financial year {others}; this report is for {year}.")
+        raise UserMessage(
+            f"Sijilat's Upload Documents page is for financial year {others}, but this report (CR {cr}) is for "
+            f"{year}. The app did not attach the file, so nothing went to the wrong application.\n\n"
+            f"Open the right draft from Sijilat's Annual Report page, then press '{messages.START_BUTTON}' again.")
+    shown = set(_LABELLED_CR_RE.findall(text))
+    try:
+        shown |= set(re.findall(r"cr_no=(\d+)", page.content()))
+    except PlaywrightError:
+        pass
+    if cr_pattern(cr).search(text) or any(cr_pattern(cr).fullmatch(n) for n in shown):
+        if company and cr_pattern(cr).search(text) and not company_name_matches(company, text):
+            check_company(cr_context(text, cr), company, cr)
+        print(f"[UPLOAD] The application on screen is for CR {cr}.")
+        return
+    if shown:
+        others = ", ".join(sorted(shown))
+        print(f"[DETAIL] Upload page shows CR {others}; this report is for CR {cr}.")
+        raise UserMessage(
+            f"Sijilat's Upload Documents page is for CR {others}, but this report is for CR {cr}. The app did not "
+            "attach the file, so nothing went to the wrong application.\n\n"
+            f"Open the right draft from Sijilat's Annual Report page, then press '{messages.START_BUTTON}' again.")
+    # Nothing on the page names a CR: this run opened the application for this CR itself (CR step, its own
+    # draft's link, or a page that showed this CR), so the file goes to it.
+    print(f"[UPLOAD] Sijilat's upload page names no CR; the application was opened for CR {cr} in this run.")
 
 
 def save_review_evidence(page: Page):

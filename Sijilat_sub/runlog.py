@@ -45,8 +45,9 @@ import time
 from typing import Any, Iterator
 
 import appdirs_local
+import context
 
-APP_VERSION = "3.0"
+APP_VERSION = "3.1"
 
 KINDS = ("annual_report", "postpone_letter")
 OUTCOMES = ("ready_for_review", "stopped_by_user", "error", "not_approved")
@@ -170,10 +171,20 @@ class Run:
         self._human_spans: list[tuple[float, float]] = []
 
     @classmethod
-    def start(cls, kind: str, pdf_path: str) -> "Run":
-        """Starts a run and makes it current. A run still open is closed as abandoned first."""
+    def start(cls, kind: str, pdf_path: str, exclusive: bool = True) -> "Run":
+        """
+        Starts a run. exclusive (single-file mode): it becomes the current run, and a run still open is closed
+        as abandoned first. exclusive=False (batch mode, where one report is read while another is filed):
+        other open runs are left alone and this run is not made the global current run; bind it to the
+        thread with context.job(run=run) so runlog.current() finds it there. Either way a run nobody
+        finishes is written as abandoned at exit.
+        """
         global _current
         run = cls(kind, pdf_path)
+        if not exclusive:
+            with _lock:
+                _unfinished.append(run)
+            return run
         with _lock:
             previous = _current
         if previous is not None and not previous.finished:
@@ -368,7 +379,14 @@ def _append(record: dict, month: str) -> str | None:
 
 
 def current() -> "Run | None":
-    """The run in progress, so confirm.py can log approvals without passing objects around."""
+    """
+    The run in progress, so confirm.py can log approvals without passing objects around. A run bound to this
+    thread (context.job(run=...)) comes first; once that run has finished this is None, never another
+    report's run. With no run bound, the global current run (single-file mode).
+    """
+    bound = context.current_run()
+    if bound is not None:
+        return None if bound.finished else bound
     with _lock:
         return _current
 
